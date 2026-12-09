@@ -11,10 +11,23 @@ from app.schemas.auth import AdminResetPasswordSchema
 from app.schemas.staff import (
     StaffAssignCustomersSchema,
     StaffCreateSchema,
+    StaffRouteAddItemSchema,
+    StaffRouteCompletionSchema,
+    StaffRouteReorderSchema,
+    StaffRouteStartSchema,
     StaffUpdateSchema,
 )
 from app.services.customer_service import serialize_customer
 from app.services.delivery_service import serialize_delivery
+from app.services.staff_route_service import (
+    add_customer_to_staff_route,
+    get_available_route_customers,
+    get_staff_daily_route,
+    remove_customer_from_staff_route,
+    reorder_staff_route,
+    set_route_customer_completion,
+    start_staff_route_run,
+)
 from app.services.staff_service import (
     assign_customers_to_staff,
     create_staff,
@@ -280,3 +293,203 @@ def staff_dashboard():
     stats = get_staff_daily_stats(staff_profile, target_date)
     stats["can_record_payments"] = staff_profile.can_record_payments
     return success_response(data=stats)
+
+
+def _require_own_staff_profile():
+    staff_profile = get_current_staff_profile(g.current_user)
+    if staff_profile is None:
+        return None, error_response("Staff profile not found.", 404, "STAFF_NOT_FOUND")
+    supplied_staff_id = request.args.get("staff_id")
+    if supplied_staff_id and supplied_staff_id.strip() != str(staff_profile.id):
+        return None, error_response(
+            "You can only access or modify your own daily route.",
+            403,
+            "FORBIDDEN",
+        )
+    return staff_profile, None
+
+
+@staff_portal_bp.get("/route")
+@role_required("staff")
+def get_my_daily_route():
+    staff_profile, err = _require_own_staff_profile()
+    if err is not None:
+        return err
+
+    date_str = request.args.get("date")
+    try:
+        target_date = date.fromisoformat(date_str) if date_str else business_today()
+    except ValueError:
+        return error_response("Invalid date format. Use YYYY-MM-DD.", 422, "INVALID_DATE")
+
+    return success_response(data=get_staff_daily_route(staff_profile, target_date))
+
+
+@staff_portal_bp.get("/route/available-customers")
+@role_required("staff")
+def list_my_route_available_customers():
+    staff_profile, err = _require_own_staff_profile()
+    if err is not None:
+        return err
+
+    search = (request.args.get("q") or "").strip()
+    return success_response(data=get_available_route_customers(staff_profile, search=search))
+
+
+@staff_portal_bp.post("/route/items")
+@role_required("staff")
+def add_my_route_item():
+    staff_profile, err = _require_own_staff_profile()
+    if err is not None:
+        return err
+
+    raw = request.get_json(silent=True)
+    if isinstance(raw, dict) and raw.get("staff_id") and str(raw.get("staff_id")) != str(staff_profile.id):
+        return error_response(
+            "You can only access or modify your own daily route.", 403, "FORBIDDEN"
+        )
+    data = validate_payload(StaffRouteAddItemSchema, raw)
+    try:
+        route_data = add_customer_to_staff_route(
+            staff_profile,
+            customer_id=data["customer_id"],
+            position=data.get("position"),
+            notes=data.get("notes"),
+            actor_user_id=g.current_user.id,
+        )
+    except LookupError as exc:
+        db.session.rollback()
+        return error_response(str(exc), 404, "NOT_FOUND")
+    except PermissionError as exc:
+        db.session.rollback()
+        return error_response(str(exc), 403, "FORBIDDEN")
+    except ValueError as exc:
+        db.session.rollback()
+        return error_response(str(exc), 409, "ROUTE_DUPLICATE_CUSTOMER")
+
+    return success_response(
+        data=route_data,
+        message="Customer added to your daily route.",
+        status_code=201,
+    )
+
+
+@staff_portal_bp.delete("/route/items/<item_id>")
+@role_required("staff")
+def delete_my_route_item(item_id: str):
+    staff_profile, err = _require_own_staff_profile()
+    if err is not None:
+        return err
+
+    try:
+        item_uuid = uuid.UUID(item_id)
+    except ValueError:
+        return error_response("Invalid route item ID.", 422, "INVALID_UUID")
+
+    try:
+        route_data = remove_customer_from_staff_route(
+            staff_profile,
+            item_id=item_uuid,
+            actor_user_id=g.current_user.id,
+        )
+    except LookupError as exc:
+        db.session.rollback()
+        return error_response(str(exc), 404, "NOT_FOUND")
+    except PermissionError as exc:
+        db.session.rollback()
+        return error_response(str(exc), 403, "FORBIDDEN")
+
+    return success_response(
+        data=route_data,
+        message="Customer removed from your daily route. Customer account and history remain intact.",
+    )
+
+
+@staff_portal_bp.put("/route/reorder")
+@role_required("staff")
+def reorder_my_route():
+    staff_profile, err = _require_own_staff_profile()
+    if err is not None:
+        return err
+
+    raw = request.get_json(silent=True)
+    if isinstance(raw, dict) and raw.get("staff_id") and str(raw.get("staff_id")) != str(staff_profile.id):
+        return error_response(
+            "You can only access or modify your own daily route.", 403, "FORBIDDEN"
+        )
+    data = validate_payload(StaffRouteReorderSchema, raw)
+    try:
+        route_data = reorder_staff_route(
+            staff_profile,
+            item_ids=data["item_ids"],
+            actor_user_id=g.current_user.id,
+        )
+    except PermissionError as exc:
+        db.session.rollback()
+        return error_response(str(exc), 403, "FORBIDDEN")
+    except ValueError as exc:
+        db.session.rollback()
+        return error_response(str(exc), 422, "VALIDATION_ERROR")
+
+    return success_response(data=route_data, message="Daily route order saved.")
+
+
+@staff_portal_bp.post("/route/start")
+@role_required("staff")
+def start_my_daily_route():
+    staff_profile, err = _require_own_staff_profile()
+    if err is not None:
+        return err
+
+    raw = request.get_json(silent=True) or {}
+    if isinstance(raw, dict) and raw.get("staff_id") and str(raw.get("staff_id")) != str(staff_profile.id):
+        return error_response(
+            "You can only access or modify your own daily route.", 403, "FORBIDDEN"
+        )
+    data = validate_payload(StaffRouteStartSchema, raw)
+    route_data = start_staff_route_run(
+        staff_profile,
+        route_date=data.get("date"),
+        actor_user_id=g.current_user.id,
+    )
+    return success_response(data=route_data, message="Daily route started.")
+
+
+@staff_portal_bp.post("/route/completions")
+@role_required("staff")
+def toggle_my_route_completion():
+    staff_profile, err = _require_own_staff_profile()
+    if err is not None:
+        return err
+
+    raw = request.get_json(silent=True)
+    if isinstance(raw, dict) and raw.get("staff_id") and str(raw.get("staff_id")) != str(staff_profile.id):
+        return error_response(
+            "You can only access or modify your own daily route.", 403, "FORBIDDEN"
+        )
+    data = validate_payload(StaffRouteCompletionSchema, raw)
+    try:
+        route_data = set_route_customer_completion(
+            staff_profile,
+            customer_id=data["customer_id"],
+            route_date=data.get("date"),
+            is_completed=data["is_completed"],
+            notes=data.get("notes"),
+            actor_user_id=g.current_user.id,
+        )
+    except LookupError as exc:
+        db.session.rollback()
+        return error_response(str(exc), 404, "NOT_FOUND")
+    except PermissionError as exc:
+        db.session.rollback()
+        return error_response(str(exc), 403, "FORBIDDEN")
+    except ValueError as exc:
+        db.session.rollback()
+        return error_response(str(exc), 422, "VALIDATION_ERROR")
+
+    return success_response(
+        data=route_data,
+        message=(
+            "Stop marked as completed." if data["is_completed"] else "Stop marked as pending."
+        ),
+    )

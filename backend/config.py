@@ -8,7 +8,7 @@ REPO_ROOT = BASE_DIR.parent
 
 # Load .env from repo root or backend directory for local development only.
 # Existing environment variables always take precedence.
-if os.environ.get("FLASK_ENV", "development").lower() != "production":
+if os.environ.get("FLASK_ENV", "development").lower() not in {"production", "testing"}:
     for env_path in (REPO_ROOT / ".env", BASE_DIR / ".env"):
         if env_path.exists():
             load_dotenv(env_path, override=False)

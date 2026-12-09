@@ -8,6 +8,7 @@ import { PreviousDuesCard } from '../components/history/PreviousDuesCard';
 import { AuthProvider } from '../context/AuthContext';
 import { ToastProvider } from '../context/ToastContext';
 import { ManagerDashboardPage } from '../pages/manager/ManagerDashboardPage';
+import { StaffDailyRoutePage } from '../pages/staff/StaffDailyRoutePage';
 import {
   api,
   clearSessionTokens,
@@ -356,5 +357,237 @@ describe('Production API URL normalization & user-friendly login error messages'
     await userEvent.click(screen.getByRole('button', { name: /sign in/i }));
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Invalid username or password.');
+  });
+});
+
+describe('StaffDailyRoutePage workflow (add between, reorder, remove safely, daily completion)', () => {
+  beforeEach(() => {
+    clearSessionTokens();
+    vi.restoreAllMocks();
+  });
+
+  const makeRoutePayload = (items: Array<{ id: string; cid: string; name: string; pos: number; completed?: boolean }>, runStatus: 'not_started' | 'in_progress' | 'completed' = 'not_started') => ({
+    staff_id: 'staff-1',
+    staff_name: 'Ravi Route',
+    assigned_area: 'Sector 1',
+    can_record_payments: false,
+    route_date: '2026-12-09',
+    run: {
+      id: runStatus === 'not_started' ? null : 'run-1',
+      status: runStatus,
+      started_at: runStatus === 'not_started' ? null : '2026-12-09T06:00:00+05:30',
+      completed_at: null,
+    },
+    summary: {
+      total_stops: items.length,
+      completed_stops: items.filter((i) => i.completed).length,
+      pending_stops: items.filter((i) => !i.completed).length,
+      completion_percentage:
+        items.length > 0
+          ? Math.round((items.filter((i) => i.completed).length / items.length) * 1000) / 10
+          : 0,
+    },
+    items: items.map((i, idx) => ({
+      id: i.id,
+      position: idx + 1,
+      sequence_number: idx + 1,
+      notes: null,
+      is_completed: Boolean(i.completed),
+      completed_at: i.completed ? '2026-12-09T06:15:00+05:30' : null,
+      completion_notes: null,
+      customer: {
+        id: i.cid,
+        customer_code: `CUST-${i.pos}`,
+        full_name: i.name,
+        whatsapp_number: `987654320${i.pos}`,
+        alternate_phone: null,
+        address: `House ${i.pos}, Sector 1`,
+        area: 'Sector 1',
+        milk_type: { id: 'milk-1', name: 'Cow Milk', code: 'cow' },
+        current_price_per_litre: '65.00',
+        morning_enabled: true,
+        evening_enabled: false,
+        is_active: true,
+        in_service_today: true,
+        outstanding_balance: '120.00',
+      },
+      today_deliveries: {
+        morning: {
+          id: `del-${i.pos}`,
+          status: 'delivered' as const,
+          quantity_ml: 1000,
+          quantity_litres: '1.000',
+        },
+        evening: null,
+      },
+    })),
+  });
+
+  it('supports adding between customers, Move Up reordering + Save, safe removal, Start Route, and Mark Completed', async () => {
+    const initialItems = [
+      { id: 'item-a', cid: 'cust-a', name: 'Customer A', pos: 1 },
+      { id: 'item-b', cid: 'cust-b', name: 'Customer B', pos: 2 },
+      { id: 'item-c', cid: 'cust-c', name: 'Customer C', pos: 3 },
+    ];
+
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
+      if (url === '/staff-portal/route') {
+        return { data: { data: makeRoutePayload(initialItems) } } as never;
+      }
+      if (url === '/staff-portal/route/available-customers') {
+        return {
+          data: {
+            data: [
+              {
+                id: 'cust-a',
+                customer_code: 'CUST-1',
+                full_name: 'Customer A',
+                whatsapp_number: '9876543201',
+                address: 'House 1',
+                area: 'Sector 1',
+                milk_type: { id: 'milk-1', name: 'Cow Milk', code: 'cow' },
+                current_price_per_litre: '65.00',
+                morning_enabled: true,
+                evening_enabled: false,
+                in_route: true,
+                route_position: 1,
+              },
+              {
+                id: 'cust-x',
+                customer_code: 'CUST-9',
+                full_name: 'Customer X',
+                whatsapp_number: '9876543209',
+                address: 'House 9',
+                area: 'Sector 1',
+                milk_type: { id: 'milk-1', name: 'Cow Milk', code: 'cow' },
+                current_price_per_litre: '65.00',
+                morning_enabled: true,
+                evening_enabled: false,
+                in_route: false,
+                route_position: null,
+              },
+            ],
+          },
+        } as never;
+      }
+      throw new Error(`Unexpected GET ${url}`);
+    });
+
+    const postSpy = vi.spyOn(api, 'post').mockImplementation(async (url: string) => {
+      if (url === '/staff-portal/route/items') {
+        return {
+          data: {
+            data: makeRoutePayload([
+              { id: 'item-a', cid: 'cust-a', name: 'Customer A', pos: 1 },
+              { id: 'item-x', cid: 'cust-x', name: 'Customer X', pos: 9 },
+              { id: 'item-b', cid: 'cust-b', name: 'Customer B', pos: 2 },
+              { id: 'item-c', cid: 'cust-c', name: 'Customer C', pos: 3 },
+            ]),
+          },
+        } as never;
+      }
+      if (url === '/staff-portal/route/start') {
+        return {
+          data: { data: makeRoutePayload(initialItems, 'in_progress') },
+        } as never;
+      }
+      if (url === '/staff-portal/route/completions') {
+        return {
+          data: {
+            data: makeRoutePayload(
+              [
+                { id: 'item-a', cid: 'cust-a', name: 'Customer A', pos: 1, completed: true },
+                { id: 'item-b', cid: 'cust-b', name: 'Customer B', pos: 2 },
+                { id: 'item-c', cid: 'cust-c', name: 'Customer C', pos: 3 },
+              ],
+              'in_progress'
+            ),
+          },
+        } as never;
+      }
+      throw new Error(`Unexpected POST ${url}`);
+    });
+
+    const putSpy = vi.spyOn(api, 'put').mockResolvedValue({
+      data: {
+        data: makeRoutePayload([
+          { id: 'item-b', cid: 'cust-b', name: 'Customer B', pos: 2 },
+          { id: 'item-a', cid: 'cust-a', name: 'Customer A', pos: 1 },
+          { id: 'item-c', cid: 'cust-c', name: 'Customer C', pos: 3 },
+        ]),
+      },
+    } as never);
+
+    const deleteSpy = vi.spyOn(api, 'delete').mockResolvedValue({
+      data: {
+        data: makeRoutePayload([
+          { id: 'item-b', cid: 'cust-b', name: 'Customer B', pos: 2 },
+          { id: 'item-c', cid: 'cust-c', name: 'Customer C', pos: 3 },
+        ]),
+      },
+    } as never);
+
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <StaffDailyRoutePage />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText('Customer A')).toBeInTheDocument();
+    expect(screen.getByText('Customer B')).toBeInTheDocument();
+    expect(screen.getByText('Customer C')).toBeInTheDocument();
+    expect(getSpy).toHaveBeenCalledWith('/staff-portal/route', expect.any(Object));
+
+    // Reorder via Move Up on Customer B -> Save Route Order
+    await userEvent.click(screen.getByRole('button', { name: /Move Customer B up/i }));
+    expect(await screen.findByText(/You changed your route order/i)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: /Save Route Order/i }));
+    await waitFor(() =>
+      expect(putSpy).toHaveBeenCalledWith('/staff-portal/route/reorder', {
+        item_ids: ['item-b', 'item-a', 'item-c'],
+      })
+    );
+
+    // Start Route & Mark Completed
+    await userEvent.click(screen.getByRole('button', { name: /Start Route/i }));
+    await waitFor(() =>
+      expect(postSpy).toHaveBeenCalledWith('/staff-portal/route/start', {
+        date: expect.any(String),
+      })
+    );
+    const completeBtns = screen.getAllByRole('button', { name: /Mark Completed/i });
+    await userEvent.click(completeBtns[0]);
+    await waitFor(() =>
+      expect(postSpy).toHaveBeenCalledWith(
+        '/staff-portal/route/completions',
+        expect.objectContaining({ is_completed: true })
+      )
+    );
+
+    // Open Add Customer modal & insert Customer X between A and B
+    await userEvent.click(screen.getByRole('button', { name: /Add Customer/i }));
+    const custXRow = await screen.findByText('Customer X');
+    await userEvent.click(custXRow.closest('button')!);
+    await userEvent.selectOptions(screen.getByLabelText(/Insert Position/i), '2');
+    await userEvent.click(screen.getByRole('button', { name: /Add to Route/i }));
+    await waitFor(() =>
+      expect(postSpy).toHaveBeenCalledWith('/staff-portal/route/items', {
+        customer_id: 'cust-x',
+        position: 2,
+        notes: null,
+      })
+    );
+
+    // Safe remove confirmation dialog check
+    await userEvent.click(screen.getByRole('button', { name: /Remove Customer A from route/i }));
+    expect(
+      await screen.findByText(/the customer record, milk entries, bills, and payment history remain completely intact/i)
+    ).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: /Remove from Route/i }));
+    await waitFor(() =>
+      expect(deleteSpy).toHaveBeenCalledWith('/staff-portal/route/items/item-a')
+    );
   });
 });

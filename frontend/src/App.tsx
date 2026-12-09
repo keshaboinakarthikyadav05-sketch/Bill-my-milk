@@ -23,6 +23,7 @@ import { CustomerPaymentsPage } from './pages/customer/CustomerPaymentsPage';
 import { ManagerDashboardPage } from './pages/manager/ManagerDashboardPage';
 import { StaffCustomersPage } from './pages/staff/StaffCustomersPage';
 import { StaffCustomerHistoryPage } from './pages/staff/StaffCustomerHistoryPage';
+import { StaffDailyRoutePage } from './pages/staff/StaffDailyRoutePage';
 import { StaffDashboardPage } from './pages/staff/StaffDashboardPage';
 import { StaffHistoryPage } from './pages/staff/StaffHistoryPage';
 import { StaffQuickEntryPage } from './pages/staff/StaffQuickEntryPage';
@@ -77,6 +78,7 @@ export const App: React.FC = () => (
           <Route element={<ProtectedRoute allowedRoles={['staff']} />}>
             <Route path="/staff" element={<DashboardLayout />}>
               <Route index element={<StaffDashboardPage />} />
+              <Route path="route" element={<StaffDailyRoutePage />} />
               <Route path="entry" element={<StaffQuickEntryPage />} />
               <Route path="customers" element={<StaffCustomersPage />} />
               <Route path="history" element={<StaffHistoryPage />} />

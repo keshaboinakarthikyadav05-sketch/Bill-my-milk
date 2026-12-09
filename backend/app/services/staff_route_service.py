@@ -1,0 +1,563 @@
+from datetime import date
+import uuid
+import sqlalchemy as sa
+from extensions import db
+from app.models.dairy import (
+    Customer,
+    StaffAssignment,
+    StaffDailyRouteCompletion,
+    StaffDailyRouteItem,
+    StaffDailyRouteRun,
+    StaffProfile,
+)
+from app.models.delivery import DailyConsumption
+from app.permissions.decorators import staff_has_customer_access
+from app.services.audit_service import record_audit_log
+from app.services.customer_service import compute_customer_outstanding_balance
+from app.services.price_service import get_current_price_record, get_effective_price
+from app.utils.timezone import business_today, format_business_iso, utc_now
+
+
+def _rebalance_positions(ordered_items: list[StaffDailyRouteItem]) -> None:
+    """
+    Atomically renumber route items cleanly using a temporary positive offset
+    so unique (staff_id, position) and check (position >= 1) constraints
+    never fail mid-flush on PostgreSQL.
+    """
+    if not ordered_items:
+        return
+    temp_offset = len(ordered_items) + 10000
+    for idx, item in enumerate(ordered_items, start=1):
+        item.position = temp_offset + idx
+    db.session.flush()
+    for idx, item in enumerate(ordered_items, start=1):
+        item.position = idx
+    db.session.flush()
+
+
+def _load_authorized_route_items(staff_id: uuid.UUID) -> list[StaffDailyRouteItem]:
+    """Return ordered route items scoped strictly to customers actively assigned to this staff member."""
+    return list(
+        db.session.scalars(
+            sa.select(StaffDailyRouteItem)
+            .join(Customer, Customer.id == StaffDailyRouteItem.customer_id)
+            .join(
+                StaffAssignment,
+                sa.and_(
+                    StaffAssignment.customer_id == Customer.id,
+                    StaffAssignment.staff_id == staff_id,
+                    StaffAssignment.is_active.is_(True),
+                ),
+            )
+            .where(
+                StaffDailyRouteItem.staff_id == staff_id,
+                Customer.is_deleted.is_(False),
+            )
+            .order_by(StaffDailyRouteItem.position.asc(), StaffDailyRouteItem.created_at.asc())
+        ).all()
+    )
+
+
+def get_staff_daily_route(staff: StaffProfile, target_date: date | None = None) -> dict:
+    route_date = target_date or business_today()
+    items = _load_authorized_route_items(staff.id)
+    customer_ids = [item.customer_id for item in items]
+
+    completions_map: dict[uuid.UUID, StaffDailyRouteCompletion] = {}
+    deliveries_map: dict[tuple[uuid.UUID, str], DailyConsumption] = {}
+
+    if customer_ids:
+        comp_rows = db.session.scalars(
+            sa.select(StaffDailyRouteCompletion).where(
+                StaffDailyRouteCompletion.staff_id == staff.id,
+                StaffDailyRouteCompletion.route_date == route_date,
+                StaffDailyRouteCompletion.customer_id.in_(customer_ids),
+            )
+        ).all()
+        completions_map = {c.customer_id: c for c in comp_rows}
+
+        deliv_rows = db.session.scalars(
+            sa.select(DailyConsumption).where(
+                DailyConsumption.customer_id.in_(customer_ids),
+                DailyConsumption.delivery_date == route_date,
+            )
+        ).all()
+        deliveries_map = {(d.customer_id, d.session): d for d in deliv_rows}
+
+    serialized_items: list[dict] = []
+    for display_seq, item in enumerate(items, start=1):
+        cust = item.customer
+        if cust is None:
+            continue
+
+        eff_price = get_effective_price(cust.id, route_date)
+        if eff_price is None:
+            cur_rec = get_current_price_record(cust.id)
+            eff_price = cur_rec.price_per_litre if cur_rec else 0
+
+        morning_rec = deliveries_map.get((cust.id, "morning"))
+        evening_rec = deliveries_map.get((cust.id, "evening"))
+        comp = completions_map.get(cust.id)
+        is_completed = bool(comp and comp.is_completed)
+
+        in_service = cust.service_start_date <= route_date and (
+            cust.service_end_date is None or cust.service_end_date >= route_date
+        )
+        outstanding = compute_customer_outstanding_balance(cust)
+
+        serialized_items.append(
+            {
+                "id": str(item.id),
+                "position": item.position,
+                "sequence_number": display_seq,
+                "notes": item.notes,
+                "is_completed": is_completed,
+                "completed_at": format_business_iso(comp.completed_at) if (comp and comp.completed_at) else None,
+                "completion_notes": comp.notes if comp else None,
+                "customer": {
+                    "id": str(cust.id),
+                    "customer_code": cust.customer_code,
+                    "full_name": cust.full_name,
+                    "whatsapp_number": cust.whatsapp_number,
+                    "alternate_phone": cust.alternate_phone,
+                    "address": cust.address,
+                    "area": cust.area,
+                    "milk_type": cust.milk_type.to_dict() if cust.milk_type else None,
+                    "current_price_per_litre": f"{eff_price:.2f}",
+                    "morning_enabled": cust.morning_enabled,
+                    "evening_enabled": cust.evening_enabled,
+                    "is_active": cust.is_active,
+                    "in_service_today": in_service and cust.is_active,
+                    "outstanding_balance": f"{outstanding:.2f}",
+                },
+                "today_deliveries": {
+                    "morning": (
+                        {
+                            "id": str(morning_rec.id),
+                            "status": morning_rec.status,
+                            "quantity_ml": morning_rec.quantity_ml,
+                            "quantity_litres": f"{morning_rec.quantity_ml / 1000:.3f}",
+                        }
+                        if morning_rec
+                        else None
+                    ),
+                    "evening": (
+                        {
+                            "id": str(evening_rec.id),
+                            "status": evening_rec.status,
+                            "quantity_ml": evening_rec.quantity_ml,
+                            "quantity_litres": f"{evening_rec.quantity_ml / 1000:.3f}",
+                        }
+                        if evening_rec
+                        else None
+                    ),
+                },
+            }
+        )
+
+    run = db.session.scalar(
+        sa.select(StaffDailyRouteRun).where(
+            StaffDailyRouteRun.staff_id == staff.id,
+            StaffDailyRouteRun.route_date == route_date,
+        )
+    )
+    total_stops = len(serialized_items)
+    completed_stops = sum(1 for row in serialized_items if row["is_completed"])
+    pending_stops = max(0, total_stops - completed_stops)
+    completion_pct = round((completed_stops / total_stops) * 100.0, 1) if total_stops > 0 else 0.0
+
+    return {
+        "staff_id": str(staff.id),
+        "staff_name": staff.full_name,
+        "assigned_area": staff.assigned_area,
+        "can_record_payments": staff.can_record_payments,
+        "route_date": route_date.isoformat(),
+        "run": {
+            "id": str(run.id) if run else None,
+            "status": run.status if run else "not_started",
+            "started_at": format_business_iso(run.started_at) if (run and run.started_at) else None,
+            "completed_at": format_business_iso(run.completed_at) if (run and run.completed_at) else None,
+        },
+        "summary": {
+            "total_stops": total_stops,
+            "completed_stops": completed_stops,
+            "pending_stops": pending_stops,
+            "completion_percentage": completion_pct,
+        },
+        "items": serialized_items,
+    }
+
+
+def get_available_route_customers(staff: StaffProfile, search: str = "") -> list[dict]:
+    """List authorized active customers assigned to this staff member with current route status."""
+    stmt = (
+        sa.select(Customer)
+        .join(
+            StaffAssignment,
+            sa.and_(
+                StaffAssignment.customer_id == Customer.id,
+                StaffAssignment.staff_id == staff.id,
+                StaffAssignment.is_active.is_(True),
+            ),
+        )
+        .where(
+            Customer.is_deleted.is_(False),
+            Customer.is_active.is_(True),
+        )
+        .order_by(Customer.full_name.asc())
+    )
+    if search:
+        like = f"%{search}%"
+        stmt = stmt.where(
+            sa.or_(
+                Customer.full_name.ilike(like),
+                Customer.customer_code.ilike(like),
+                Customer.whatsapp_number.ilike(like),
+                Customer.address.ilike(like),
+                Customer.area.ilike(like),
+            )
+        )
+
+    customers = db.session.scalars(stmt).all()
+    existing_items = db.session.scalars(
+        sa.select(StaffDailyRouteItem).where(StaffDailyRouteItem.staff_id == staff.id)
+    ).all()
+    route_pos_by_customer = {item.customer_id: item.position for item in existing_items}
+
+    today = business_today()
+    out: list[dict] = []
+    for c in customers:
+        eff_price = get_effective_price(c.id, today)
+        if eff_price is None:
+            cur_rec = get_current_price_record(c.id)
+            eff_price = cur_rec.price_per_litre if cur_rec else 0
+
+        pos = route_pos_by_customer.get(c.id)
+        out.append(
+            {
+                "id": str(c.id),
+                "customer_code": c.customer_code,
+                "full_name": c.full_name,
+                "whatsapp_number": c.whatsapp_number,
+                "address": c.address,
+                "area": c.area,
+                "milk_type": c.milk_type.to_dict() if c.milk_type else None,
+                "current_price_per_litre": f"{eff_price:.2f}",
+                "morning_enabled": c.morning_enabled,
+                "evening_enabled": c.evening_enabled,
+                "in_route": pos is not None,
+                "route_position": pos,
+            }
+        )
+    return out
+
+
+def add_customer_to_staff_route(
+    staff: StaffProfile,
+    *,
+    customer_id: uuid.UUID,
+    position: int | None,
+    notes: str | None,
+    actor_user_id: uuid.UUID,
+) -> dict:
+    customer = db.session.get(Customer, customer_id)
+    if customer is None or customer.is_deleted:
+        raise LookupError("Customer not found.")
+
+    if not staff_has_customer_access(staff, customer.id):
+        raise PermissionError(
+            "You can only add customers assigned to your account to your daily route."
+        )
+
+    existing_dup = db.session.scalar(
+        sa.select(StaffDailyRouteItem).where(
+            StaffDailyRouteItem.staff_id == staff.id,
+            StaffDailyRouteItem.customer_id == customer.id,
+        )
+    )
+    if existing_dup is not None:
+        raise ValueError(
+            f"{customer.full_name} is already in your daily route at position #{existing_dup.position}."
+        )
+
+    existing_items = list(
+        db.session.scalars(
+            sa.select(StaffDailyRouteItem)
+            .where(StaffDailyRouteItem.staff_id == staff.id)
+            .order_by(StaffDailyRouteItem.position.asc())
+            .with_for_update()
+        ).all()
+    )
+
+    target_pos = len(existing_items) + 1 if position is None else min(max(position, 1), len(existing_items) + 1)
+
+    new_item = StaffDailyRouteItem(
+        staff_id=staff.id,
+        customer_id=customer.id,
+        position=len(existing_items) + 10001,
+        notes=(notes or "").strip() or None,
+    )
+    db.session.add(new_item)
+    db.session.flush()
+
+    updated_order = list(existing_items)
+    updated_order.insert(target_pos - 1, new_item)
+    _rebalance_positions(updated_order)
+
+    record_audit_log(
+        action="staff_route.item_added",
+        entity_type="staff_daily_route_item",
+        entity_id=str(new_item.id),
+        actor_user_id=actor_user_id,
+        actor_role="staff",
+        after_state={
+            "staff_id": str(staff.id),
+            "customer_id": str(customer.id),
+            "position": new_item.position,
+        },
+    )
+    db.session.commit()
+    return get_staff_daily_route(staff)
+
+
+def remove_customer_from_staff_route(
+    staff: StaffProfile,
+    *,
+    item_id: uuid.UUID,
+    actor_user_id: uuid.UUID,
+) -> dict:
+    item = db.session.get(StaffDailyRouteItem, item_id)
+    if item is None:
+        raise LookupError("Route item not found.")
+    if item.staff_id != staff.id:
+        raise PermissionError("You do not have permission to modify another staff member's route.")
+
+    removed_customer_id = str(item.customer_id)
+    removed_pos = item.position
+    db.session.delete(item)
+    db.session.flush()
+
+    remaining = list(
+        db.session.scalars(
+            sa.select(StaffDailyRouteItem)
+            .where(StaffDailyRouteItem.staff_id == staff.id)
+            .order_by(StaffDailyRouteItem.position.asc())
+            .with_for_update()
+        ).all()
+    )
+    _rebalance_positions(remaining)
+
+    record_audit_log(
+        action="staff_route.item_removed",
+        entity_type="staff_daily_route_item",
+        entity_id=str(item_id),
+        actor_user_id=actor_user_id,
+        actor_role="staff",
+        before_state={
+            "staff_id": str(staff.id),
+            "customer_id": removed_customer_id,
+            "position": removed_pos,
+        },
+    )
+    db.session.commit()
+    return get_staff_daily_route(staff)
+
+
+def reorder_staff_route(
+    staff: StaffProfile,
+    *,
+    item_ids: list[uuid.UUID],
+    actor_user_id: uuid.UUID,
+) -> dict:
+    if len(set(item_ids)) != len(item_ids):
+        raise ValueError("Duplicate route item IDs are not allowed.")
+
+    existing_items = list(
+        db.session.scalars(
+            sa.select(StaffDailyRouteItem)
+            .where(StaffDailyRouteItem.staff_id == staff.id)
+            .order_by(StaffDailyRouteItem.position.asc())
+            .with_for_update()
+        ).all()
+    )
+    existing_by_id = {item.id: item for item in existing_items}
+
+    foreign_or_missing = [iid for iid in item_ids if iid not in existing_by_id]
+    if foreign_or_missing:
+        # Distinguish cross-staff tampering attempt cleanly from missing IDs
+        foreign = db.session.scalar(
+            sa.select(StaffDailyRouteItem).where(
+                StaffDailyRouteItem.id.in_(foreign_or_missing),
+                StaffDailyRouteItem.staff_id != staff.id,
+            )
+        )
+        if foreign is not None:
+            raise PermissionError(
+                "You do not have permission to reorder another staff member's route."
+            )
+        raise ValueError("One or more route items do not belong to your current route.")
+
+    if len(item_ids) != len(existing_items):
+        raise ValueError("Reordered list must include all items currently in your route.")
+
+    previous_order = [str(item.customer_id) for item in existing_items]
+    reordered = [existing_by_id[iid] for iid in item_ids]
+    _rebalance_positions(reordered)
+
+    record_audit_log(
+        action="staff_route.reordered",
+        entity_type="staff_profile",
+        entity_id=str(staff.id),
+        actor_user_id=actor_user_id,
+        actor_role="staff",
+        before_state={"customer_order": previous_order},
+        after_state={"customer_order": [str(item.customer_id) for item in reordered]},
+    )
+    db.session.commit()
+    return get_staff_daily_route(staff)
+
+
+def _get_or_create_daily_run(staff: StaffProfile, route_date: date) -> tuple[StaffDailyRouteRun, bool]:
+    existing = db.session.scalar(
+        sa.select(StaffDailyRouteRun).where(
+            StaffDailyRouteRun.staff_id == staff.id,
+            StaffDailyRouteRun.route_date == route_date,
+        )
+    )
+    if existing is not None:
+        return existing, False
+
+    run = StaffDailyRouteRun(
+        staff_id=staff.id,
+        route_date=route_date,
+        status="in_progress",
+        started_at=utc_now(),
+    )
+    db.session.add(run)
+    db.session.flush()
+    return run, True
+
+
+def _recompute_run_status(staff: StaffProfile, run: StaffDailyRouteRun) -> None:
+    items = _load_authorized_route_items(staff.id)
+    if not items:
+        run.status = "in_progress"
+        run.completed_at = None
+        return
+
+    cust_ids = [item.customer_id for item in items]
+    completed_count = db.session.scalar(
+        sa.select(sa.func.count(StaffDailyRouteCompletion.id)).where(
+            StaffDailyRouteCompletion.staff_id == staff.id,
+            StaffDailyRouteCompletion.route_date == run.route_date,
+            StaffDailyRouteCompletion.customer_id.in_(cust_ids),
+            StaffDailyRouteCompletion.is_completed.is_(True),
+        )
+    ) or 0
+
+    if completed_count >= len(items):
+        run.status = "completed"
+        if run.completed_at is None:
+            run.completed_at = utc_now()
+    else:
+        run.status = "in_progress"
+        run.completed_at = None
+
+
+def start_staff_route_run(
+    staff: StaffProfile,
+    *,
+    route_date: date | None,
+    actor_user_id: uuid.UUID,
+) -> dict:
+    target_date = route_date or business_today()
+    run, created = _get_or_create_daily_run(staff, target_date)
+    if run.started_at is None:
+        run.started_at = utc_now()
+    _recompute_run_status(staff, run)
+
+    if created:
+        record_audit_log(
+            action="staff_route.started",
+            entity_type="staff_daily_route_run",
+            entity_id=str(run.id),
+            actor_user_id=actor_user_id,
+            actor_role="staff",
+            after_state={"route_date": target_date.isoformat(), "status": run.status},
+        )
+    db.session.commit()
+    return get_staff_daily_route(staff, target_date)
+
+
+def set_route_customer_completion(
+    staff: StaffProfile,
+    *,
+    customer_id: uuid.UUID,
+    route_date: date | None,
+    is_completed: bool,
+    notes: str | None,
+    actor_user_id: uuid.UUID,
+) -> dict:
+    target_date = route_date or business_today()
+    customer = db.session.get(Customer, customer_id)
+    if customer is None or customer.is_deleted:
+        raise LookupError("Customer not found.")
+
+    if not staff_has_customer_access(staff, customer.id):
+        raise PermissionError(
+            "You can only update completion status for customers assigned to your account."
+        )
+
+    route_item = db.session.scalar(
+        sa.select(StaffDailyRouteItem).where(
+            StaffDailyRouteItem.staff_id == staff.id,
+            StaffDailyRouteItem.customer_id == customer.id,
+        )
+    )
+    if route_item is None:
+        raise ValueError("This customer is not in your saved daily route.")
+
+    run, _ = _get_or_create_daily_run(staff, target_date)
+    comp = db.session.scalar(
+        sa.select(StaffDailyRouteCompletion).where(
+            StaffDailyRouteCompletion.staff_id == staff.id,
+            StaffDailyRouteCompletion.customer_id == customer.id,
+            StaffDailyRouteCompletion.route_date == target_date,
+        )
+    )
+    now = utc_now()
+    if comp is None:
+        comp = StaffDailyRouteCompletion(
+            staff_id=staff.id,
+            customer_id=customer.id,
+            route_date=target_date,
+            is_completed=is_completed,
+            completed_at=now if is_completed else None,
+            completed_by_user_id=actor_user_id if is_completed else None,
+            notes=(notes or "").strip() or None,
+        )
+        db.session.add(comp)
+    else:
+        comp.is_completed = is_completed
+        comp.completed_at = now if is_completed else None
+        comp.completed_by_user_id = actor_user_id if is_completed else None
+        if notes is not None:
+            comp.notes = notes.strip() or None
+
+    db.session.flush()
+    _recompute_run_status(staff, run)
+
+    record_audit_log(
+        action="staff_route.stop_completion_updated",
+        entity_type="staff_daily_route_completion",
+        entity_id=str(comp.id),
+        actor_user_id=actor_user_id,
+        actor_role="staff",
+        after_state={
+            "route_date": target_date.isoformat(),
+            "customer_id": str(customer.id),
+            "is_completed": is_completed,
+        },
+    )
+    db.session.commit()
+    return get_staff_daily_route(staff, target_date)

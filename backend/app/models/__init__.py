@@ -15,6 +15,9 @@ from app.models.dairy import (
     MilkPriceHistory,
     MilkType,
     StaffAssignment,
+    StaffDailyRouteCompletion,
+    StaffDailyRouteItem,
+    StaffDailyRouteRun,
     StaffProfile,
 )
 from app.models.delivery import (
@@ -42,6 +45,9 @@ __all__ = [
     "Customer",
     "StaffAssignment",
     "MilkPriceHistory",
+    "StaffDailyRouteItem",
+    "StaffDailyRouteRun",
+    "StaffDailyRouteCompletion",
     "DELIVERY_SESSIONS",
     "DELIVERY_STATUSES",
     "CORRECTION_REQUEST_STATUSES",

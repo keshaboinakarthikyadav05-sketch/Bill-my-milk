@@ -421,3 +421,89 @@ export interface ManagerActivityLog {
   ip_address: string | null;
   created_at: string;
 }
+
+export interface RouteMilkTypeSummary {
+  id: string;
+  name: string;
+  code?: string;
+  is_active?: boolean;
+}
+
+export interface StaffDailyRouteRun {
+  id: string | null;
+  status: 'not_started' | 'in_progress' | 'completed';
+  started_at: string | null;
+  completed_at: string | null;
+}
+
+export interface StaffDailyRouteSummary {
+  total_stops: number;
+  completed_stops: number;
+  pending_stops: number;
+  completion_percentage: number;
+}
+
+export interface StaffDailyRouteStopDelivery {
+  id: string;
+  status: 'delivered' | 'not_taken';
+  quantity_ml: number;
+  quantity_litres: string;
+}
+
+export interface StaffDailyRouteStopCustomer {
+  id: string;
+  customer_code: string;
+  full_name: string;
+  whatsapp_number: string;
+  alternate_phone: string | null;
+  address: string;
+  area: string | null;
+  milk_type: RouteMilkTypeSummary | null;
+  current_price_per_litre: string;
+  morning_enabled: boolean;
+  evening_enabled: boolean;
+  is_active: boolean;
+  in_service_today: boolean;
+  outstanding_balance: string;
+}
+
+export interface StaffDailyRouteStop {
+  id: string;
+  position: number;
+  sequence_number: number;
+  notes: string | null;
+  is_completed: boolean;
+  completed_at: string | null;
+  completion_notes: string | null;
+  customer: StaffDailyRouteStopCustomer;
+  today_deliveries: {
+    morning: StaffDailyRouteStopDelivery | null;
+    evening: StaffDailyRouteStopDelivery | null;
+  };
+}
+
+export interface StaffDailyRouteResponse {
+  staff_id: string;
+  staff_name: string;
+  assigned_area: string | null;
+  can_record_payments: boolean;
+  route_date: string;
+  run: StaffDailyRouteRun;
+  summary: StaffDailyRouteSummary;
+  items: StaffDailyRouteStop[];
+}
+
+export interface StaffDailyRouteAvailableCustomer {
+  id: string;
+  customer_code: string;
+  full_name: string;
+  whatsapp_number: string;
+  address: string;
+  area: string | null;
+  milk_type: RouteMilkTypeSummary | null;
+  current_price_per_litre: string;
+  morning_enabled: boolean;
+  evening_enabled: boolean;
+  in_route: boolean;
+  route_position: number | null;
+}

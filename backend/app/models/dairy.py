@@ -60,6 +60,22 @@ class StaffProfile(db.Model):
     user = relationship("User", back_populates="staff_profile")
     assignments = relationship("StaffAssignment", back_populates="staff")
     consumptions = relationship("DailyConsumption", back_populates="staff")
+    daily_route_items = relationship(
+        "StaffDailyRouteItem",
+        back_populates="staff",
+        order_by="StaffDailyRouteItem.position.asc()",
+        cascade="all, delete-orphan",
+    )
+    daily_route_runs = relationship(
+        "StaffDailyRouteRun",
+        back_populates="staff",
+        cascade="all, delete-orphan",
+    )
+    daily_route_completions = relationship(
+        "StaffDailyRouteCompletion",
+        back_populates="staff",
+        cascade="all, delete-orphan",
+    )
 
     def to_dict(self) -> dict:
         return {
@@ -236,3 +252,117 @@ class MilkPriceHistory(db.Model):
             "reason": self.reason,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }
+
+
+class StaffDailyRouteItem(db.Model):
+    """Persistent regular daily route sequence configured per delivery staff member."""
+
+    __tablename__ = "staff_daily_route_items"
+
+    id = db.Column(sa.Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    staff_id = db.Column(
+        sa.Uuid(as_uuid=True),
+        sa.ForeignKey("staff_profiles.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    customer_id = db.Column(
+        sa.Uuid(as_uuid=True),
+        sa.ForeignKey("customers.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    position = db.Column(sa.Integer, nullable=False)
+    notes = db.Column(sa.String(255), nullable=True)
+    created_at = db.Column(sa.DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at = db.Column(
+        sa.DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+    staff = relationship("StaffProfile", back_populates="daily_route_items")
+    customer = relationship("Customer")
+
+    __table_args__ = (
+        sa.UniqueConstraint("staff_id", "customer_id", name="uq_staff_route_staff_customer"),
+        sa.UniqueConstraint("staff_id", "position", name="uq_staff_route_staff_position"),
+        sa.CheckConstraint("position >= 1", name="positive_route_position"),
+        sa.Index("ix_staff_route_staff_position", "staff_id", "position"),
+    )
+
+
+class StaffDailyRouteRun(db.Model):
+    """Daily route session tracking for a working date (Asia/Kolkata) separate from saved order."""
+
+    __tablename__ = "staff_daily_route_runs"
+
+    id = db.Column(sa.Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    staff_id = db.Column(
+        sa.Uuid(as_uuid=True),
+        sa.ForeignKey("staff_profiles.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    route_date = db.Column(sa.Date, nullable=False, index=True)
+    status = db.Column(sa.String(20), nullable=False, default="in_progress")
+    started_at = db.Column(sa.DateTime(timezone=True), nullable=True)
+    completed_at = db.Column(sa.DateTime(timezone=True), nullable=True)
+    created_at = db.Column(sa.DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at = db.Column(
+        sa.DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+    staff = relationship("StaffProfile", back_populates="daily_route_runs")
+
+    __table_args__ = (
+        sa.UniqueConstraint("staff_id", "route_date", name="uq_staff_route_run_staff_date"),
+        sa.CheckConstraint(
+            "status IN ('not_started', 'in_progress', 'completed')",
+            name="valid_route_run_status",
+        ),
+    )
+
+
+class StaffDailyRouteCompletion(db.Model):
+    """Per-customer daily route stop completion separate from the permanent route order."""
+
+    __tablename__ = "staff_daily_route_completions"
+
+    id = db.Column(sa.Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    staff_id = db.Column(
+        sa.Uuid(as_uuid=True),
+        sa.ForeignKey("staff_profiles.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    customer_id = db.Column(
+        sa.Uuid(as_uuid=True),
+        sa.ForeignKey("customers.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    route_date = db.Column(sa.Date, nullable=False, index=True)
+    is_completed = db.Column(sa.Boolean, nullable=False, default=True)
+    completed_at = db.Column(sa.DateTime(timezone=True), nullable=True)
+    completed_by_user_id = db.Column(
+        sa.Uuid(as_uuid=True),
+        sa.ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    notes = db.Column(sa.String(255), nullable=True)
+    created_at = db.Column(sa.DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at = db.Column(
+        sa.DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+    staff = relationship("StaffProfile", back_populates="daily_route_completions")
+    customer = relationship("Customer")
+
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "staff_id",
+            "customer_id",
+            "route_date",
+            name="uq_staff_route_completion_staff_cust_date",
+        ),
+        sa.Index("ix_staff_route_completion_staff_date", "staff_id", "route_date"),
+    )

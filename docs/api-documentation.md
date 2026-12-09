@@ -62,6 +62,13 @@ Interactive OpenAPI/Swagger UI is served directly by the backend at `/api/v1/doc
 - `GET /staff`, `POST /staff`, `GET /staff/{id}`, `PATCH /staff/{id}`, `POST /staff/{id}/reset-password`, `GET /staff/{id}/reports` *(admin)*
 - `GET /assignments`, `POST /assignments` *(admin)* — Bulk assign/reassign customers to staff.
 - `GET /staff-portal/dashboard` *(staff)* — Today's assigned count, morning/evening completed, pending, completion %.
+- `GET /staff-portal/route?date=YYYY-MM-DD` *(staff)* — Staff member's ordered regular daily route merged with run status and per-customer completion/deliveries/balance for the selected IST date.
+- `GET /staff-portal/route/available-customers?q=` *(staff)* — Searchable list of assigned customers indicating whether each customer is already in the regular route.
+- `POST /staff-portal/route/items` *(staff)* — Insert an assigned customer into the regular route at a specified 1-based position (automatically re-sequences stops).
+- `DELETE /staff-portal/route/items/{item_id}` *(staff)* — Remove a stop from the regular route and re-sequence remaining stops without modifying customer or financial records.
+- `PUT /staff-portal/route/reorder` *(staff)* — Persist a complete reordered sequence of route item IDs atomically.
+- `POST /staff-portal/route/start` *(staff)* — Start today's route run for the specified IST business date without altering the saved regular route sequence.
+- `POST /staff-portal/route/completions` *(staff)* — Mark or unmark a customer stop as completed for the specified IST business date.
 
 ### Deliveries & Correction Requests (`/api/v1/deliveries`, `/api/v1/correction-requests`)
 - `GET /deliveries` *(admin, staff)* — Filter by `date`, `date_from`, `date_to`, `session`, `status`, `customer_id`, `staff_id`.

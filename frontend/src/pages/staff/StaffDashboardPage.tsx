@@ -66,12 +66,20 @@ export const StaffDashboardPage: React.FC = () => {
               {stats.pending_entries} pending entries remaining today
             </div>
           </div>
-          <Link
-            to="/staff/entry"
-            className="rounded-xl bg-white px-4 py-2.5 text-sm font-bold text-brand-900 shadow-sm hover:bg-brand-50"
-          >
-            Enter Milk →
-          </Link>
+          <div className="flex flex-wrap gap-2">
+            <Link
+              to="/staff/route"
+              className="rounded-xl border border-white/30 bg-white/15 px-4 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-white/25"
+            >
+              My Daily Route →
+            </Link>
+            <Link
+              to="/staff/entry"
+              className="rounded-xl bg-white px-4 py-2.5 text-sm font-bold text-brand-900 shadow-sm hover:bg-brand-50"
+            >
+              Enter Milk →
+            </Link>
+          </div>
         </div>
         <div className="mt-4 h-2.5 w-full overflow-hidden rounded-full bg-brand-950/60">
           <div

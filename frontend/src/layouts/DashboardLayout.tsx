@@ -13,6 +13,7 @@ import {
   Menu,
   MessageSquare,
   Milk,
+  Route,
   Settings,
   ShieldCheck,
   Truck,
@@ -26,6 +27,7 @@ import { UserRole } from '../types';
 interface NavItem {
   to: string;
   label: string;
+  mobileLabel?: string;
   icon: React.ComponentType<{ className?: string }>;
   end?: boolean;
 }
@@ -47,6 +49,7 @@ const NAV_BY_ROLE: Record<UserRole, NavItem[]> = {
   ],
   staff: [
     { to: '/staff', label: 'Today', icon: LayoutDashboard, end: true },
+    { to: '/staff/route', label: 'My Daily Route', mobileLabel: 'My Route', icon: Route },
     { to: '/staff/entry', label: 'Quick Entry', icon: CheckSquare },
     { to: '/staff/customers', label: 'My Customers', icon: Users },
     { to: '/staff/history', label: 'History', icon: Truck },
@@ -255,7 +258,7 @@ export const DashboardLayout: React.FC = () => {
         {user.role === 'staff' && (
           <nav
             aria-label="Staff mobile navigation"
-            className="fixed bottom-0 left-0 right-0 z-30 grid grid-cols-4 border-t border-slate-200 bg-white lg:hidden"
+            className="fixed bottom-0 left-0 right-0 z-30 grid grid-cols-5 border-t border-slate-200 bg-white lg:hidden"
           >
             {navItems.map((item) => {
               const Icon = item.icon;
@@ -271,7 +274,7 @@ export const DashboardLayout: React.FC = () => {
                   }
                 >
                   <Icon className="h-5 w-5" />
-                  <span>{item.label}</span>
+                  <span>{item.mobileLabel || item.label}</span>
                 </NavLink>
               );
             })}
