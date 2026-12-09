@@ -16,7 +16,7 @@ Configure separate environments (**Production** vs **Preview**):
 
 | Variable | Value Example | Secret? |
 | :--- | :--- | :--- |
-| `VITE_API_BASE_URL` | `https://billmymilk-api.onrender.com/api/v1` | No (public build-time URL) |
+| `VITE_API_BASE_URL` | `https://dairyflow-api.onrender.com/api/v1` | No (public build-time URL) |
 
 > **WARNING**: Never place `SECRET_KEY`, `JWT_SECRET_KEY`, `DATABASE_URL`, S3 keys, or `META_WHATSAPP_TOKEN` in Vercel environment variables or any `VITE_*` variable.
 

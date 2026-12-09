@@ -21,7 +21,7 @@ Bill My Milk is a production-ready multi-role dairy subscription, daily milk del
 
 - **Frontend**: React 19, TypeScript, Vite, React Router, Tailwind CSS, Axios, React Hook Form, Zod, Recharts, Lucide Icons, Vitest.
 - **Backend**: Python 3.11+ (tested on 3.14), Flask 3.1 (Application Factory), SQLAlchemy 2.0, Flask-Migrate (Alembic), PostgreSQL (`psycopg` v3), Flask-JWT-Extended, Flask-Limiter, Argon2-cffi, Marshmallow, ReportLab, OpenPyXL, Boto3, Gunicorn, Pytest.
-- **Infrastructure**: Vercel (Frontend), Render (Backend Web Service + Managed PostgreSQL), S3-compatible private object storage (Cloudflare R2 / AWS S3), Official Meta WhatsApp Business Cloud API.
+- **Infrastructure**: Vercel (Frontend), Render (Backend Web Service), Supabase PostgreSQL (Database), optional S3-compatible private object storage (Cloudflare R2 / AWS S3), Official Meta WhatsApp Business Cloud API.
 
 ---
 
@@ -65,6 +65,7 @@ Dairy_Farm/
     requirements.txt
   docs/                  # Architecture, Schema + ER diagram, API, Security, Deployment & Operations guides
   scripts/               # PostgreSQL backup, restore, and production env verification scripts
+  supabase/              # Supabase SQL schema export and database migration guide
   .env.example
   .gitignore
   render.yaml
@@ -84,7 +85,7 @@ Copy `.env.example` to `.env` and fill in your local PostgreSQL credentials and 
 ```powershell
 Copy-Item .env.example .env
 ```
-Ensure `DATABASE_URL` points to an existing local PostgreSQL database, and set `MANAGER_INITIAL_USERNAME`, `MANAGER_INITIAL_EMAIL`, and `MANAGER_INITIAL_PASSWORD` in your environment before bootstrapping.
+Ensure `DATABASE_URL` points to an existing local PostgreSQL database. For production, use the Supabase Session Pooler URL (with SSL) in Render; never put it in Vercel or a `VITE_*` variable. Set `MANAGER_INITIAL_USERNAME`, `MANAGER_INITIAL_EMAIL`, and `MANAGER_INITIAL_PASSWORD` in your environment before bootstrapping.
 
 ### 2. Backend Setup
 ```powershell
@@ -111,6 +112,46 @@ npm install
 npm run dev
 ```
 Frontend runs at `http://localhost:5173` (proxying `/api` to `http://127.0.0.1:5000`).
+
+---
+
+## Supabase, Vercel & Render Deployment
+
+The backend connects directly to PostgreSQL using SQLAlchemy/psycopg. Supabase Auth and the Supabase JavaScript client are not used; the existing Flask authentication, authorization, APIs, and database models remain in place.
+
+### Supabase setup and schema
+1. Create a Supabase project and copy its **Session pooler** connection string from **Project Settings → Database → Connection string**. Use SSL and URL-encode any special characters in the password.
+2. Keep the Supabase database empty for a new installation. Apply the checked-in Alembic migrations from `backend/`:
+   ```powershell
+   $env:DATABASE_URL="postgresql+psycopg://<user>:<password>@<session-pooler-host>:5432/postgres?sslmode=require"
+   .\.venv\Scripts\flask.exe --app wsgi:app db upgrade
+   ```
+   Or use `supabase/schema.sql` to create the current schema in the Supabase SQL Editor. Alembic migrations remain canonical for future schema changes; do not apply both setup methods to the same empty database.
+3. Configure `DATABASE_URL` with the same connection string in Render. For local development, use a local PostgreSQL URL or a dedicated non-production Supabase database.
+
+### Existing PostgreSQL data migration
+Before cutover, stop writes to the existing system and make a custom-format backup. Restore it to a new, empty Supabase database with PostgreSQL client tools:
+```powershell
+$env:SOURCE_DATABASE_URL="postgresql://<user>:<password>@<old-host>:5432/<database>?sslmode=require"
+pg_dump $env:SOURCE_DATABASE_URL --format=custom --no-owner --no-privileges --file=.\dairyflow-backup.dump
+$env:SUPABASE_DATABASE_URL="postgresql://<user>:<password>@<session-pooler-host>:5432/postgres?sslmode=require"
+pg_restore --dbname=$env:SUPABASE_DATABASE_URL --no-owner --no-privileges --exit-on-error .\dairyflow-backup.dump
+```
+Use a new/empty target so the restore does not overwrite live records. Keep the backup until row counts and application behavior are verified. If migrating from a non-PostgreSQL database, export/import the records with field mapping and validation rather than changing the existing models; this repository does not include a source SQLite/MySQL database or a source-specific data export.
+
+### Render backend
+Create a Render Blueprint from `render.yaml`. The service installs `backend/requirements.txt`, runs Alembic migrations at startup, serves the existing Flask WSGI app with Gunicorn, and exposes `/api/v1/health`.
+Set `DATABASE_URL` manually in Render to the Supabase Session Pooler URL. The Blueprint marks it `sync: false` so the credential is not stored in the repository. Set `FRONTEND_URL` and `CORS_ORIGINS` to the exact Vercel production origin(s), without trailing slashes.
+
+Required Render settings include `FLASK_ENV=production`, `DATABASE_URL`, `SECRET_KEY`, `JWT_SECRET_KEY`, `FRONTEND_URL`, `CORS_ORIGINS`, `JWT_COOKIE_SECURE=true`, `JWT_COOKIE_SAMESITE=None`, and `STORAGE_BACKEND=postgres`. The secret keys must be distinct, random values of at least 32 characters. Render generates these two keys in the Blueprint. Add the `MANAGER_INITIAL_*` variables temporarily for first-time bootstrap only, then remove the password variable.
+
+### Vercel frontend
+Import the repository into Vercel and set **Root Directory** to `frontend`, **Build Command** to `npm run build`, and **Output Directory** to `dist`. `frontend/vercel.json` supplies the SPA rewrite for deep links and refreshes.
+Set the public build-time variable `VITE_API_BASE_URL` to `https://<your-render-service>.onrender.com/api/v1`. Do not add backend secrets or Supabase database credentials to Vercel. For local development the existing Vite proxy targets `http://127.0.0.1:5000`; the checked-in frontend `.env.example` documents the API URL.
+
+After both services deploy, verify the Render health endpoint, visit the Vercel login page, refresh a deep route, and verify login/API requests in the browser. The refresh cookie requires HTTPS and the configured cross-site cookie settings for separate Vercel and Render domains.
+
+See [Supabase schema and data migration](supabase/README.md), [Vercel deployment](docs/deployment-vercel.md), [Render deployment](docs/deployment-backend.md), and [backup and restore](docs/backup-and-restore.md) for detailed procedures.
 
 ---
 
