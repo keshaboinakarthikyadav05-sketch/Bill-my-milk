@@ -1,5 +1,5 @@
 from marshmallow import Schema, ValidationError, fields, validate, validates_schema
-from app.utils.validators import is_valid_email, normalize_indian_e164_phone
+from app.utils.validators import is_valid_email, validate_login_whatsapp_number
 
 
 class LoginSchema(Schema):
@@ -24,20 +24,31 @@ class LoginSchema(Schema):
     @validates_schema
     def validate_identifier_payload(self, data, **kwargs):
         raw_ident = (data.get("identifier") or data.get("username") or "").strip()
-        if not raw_ident:
-            raise ValidationError({"identifier": ["Login identifier is required."]})
-
         ident_type = data.get("identifier_type")
-        if ident_type == "email" and not is_valid_email(raw_ident):
+        if not raw_ident:
+            empty_msg = (
+                "Please enter your WhatsApp number."
+                if ident_type == "whatsapp"
+                else "Please enter a valid email address."
+                if ident_type == "email"
+                else "Login identifier is required."
+            )
+            raise ValidationError({"identifier": [empty_msg]})
+
+        if ident_type == "username" and "@" in raw_ident:
             raise ValidationError(
                 {
                     "identifier": [
-                        "Enter a valid email address with domain (e.g., user@example.com)."
+                        "Please enter your username, not an email address. Select Email Address to log in using your email."
                     ]
                 }
             )
+        if ident_type == "email" and not is_valid_email(raw_ident):
+            raise ValidationError(
+                {"identifier": ["Please enter a valid email address."]}
+            )
         if ident_type == "whatsapp":
-            _, _, err = normalize_indian_e164_phone(raw_ident)
+            _, _, err = validate_login_whatsapp_number(raw_ident)
             if err:
                 raise ValidationError({"identifier": [err]})
 

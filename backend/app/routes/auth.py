@@ -40,7 +40,7 @@ from app.services.google_auth_service import (
 from app.utils.validators import (
     is_valid_email,
     normalize_email,
-    normalize_indian_e164_phone,
+    validate_login_whatsapp_number,
 )
 from app.utils.passwords import (
     hash_password,
@@ -138,6 +138,12 @@ def _resolve_user_for_login(
     )
 
     if identifier_type == "username":
+        if "@" in ident:
+            return None, error_response(
+                "Please enter your username, not an email address. Select Email Address to log in using your email.",
+                422,
+                "INVALID_USERNAME",
+            )
         matches = list(
             db.session.scalars(
                 base_query.where(sa.func.lower(User.username) == ident.lower())
@@ -146,7 +152,7 @@ def _resolve_user_for_login(
     elif identifier_type == "email":
         if not is_valid_email(ident):
             return None, error_response(
-                "Enter a valid email address with domain (e.g., user@example.com).",
+                "Please enter a valid email address.",
                 422,
                 "INVALID_EMAIL",
             )
@@ -160,7 +166,7 @@ def _resolve_user_for_login(
             ).all()
         )
     elif identifier_type == "whatsapp":
-        _, variants, phone_err = normalize_indian_e164_phone(ident)
+        _, variants, phone_err = validate_login_whatsapp_number(ident)
         if phone_err:
             return None, error_response(phone_err, 422, "INVALID_PHONE")
         matches = list(

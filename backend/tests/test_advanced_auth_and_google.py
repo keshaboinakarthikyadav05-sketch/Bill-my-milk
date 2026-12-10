@@ -64,18 +64,17 @@ def test_multi_identifier_login_for_admin_staff_and_customer_with_validation(
         db.session.commit()
 
     cases = [
-        ("admin", "karthik_adm", "karthik.admin@billmymilk.com", "9900112233", "+91 99001 12233", "AdminPass123!"),
-        ("staff", "ravi_staff", "ravi.staff@billmymilk.com", "9911223344", "+919911223344", staff_pw),
-        ("customer", "9922334455", "priya.cust@billmymilk.com", "9922334455", "+91-9922334455", cust_pw),
+        ("admin", "karthik_adm", "karthik.admin@billmymilk.com", "9900112233", "AdminPass123!"),
+        ("staff", "ravi_staff", "ravi.staff@billmymilk.com", "9911223344", staff_pw),
+        ("customer", "9922334455", "priya.cust@billmymilk.com", "9922334455", cust_pw),
     ]
 
     req_idx = 0
-    for expected_role, uname, email, phone_10, phone_e164, pw in cases:
+    for expected_role, uname, email, phone_10, pw in cases:
         for ident_type, ident_val in [
-            ("username", uname),
+            ("username", f"  {uname}  "),
             ("email", email.upper()),
             ("whatsapp", phone_10),
-            ("whatsapp", phone_e164),
         ]:
             req_idx += 1
             resp = client.post(
@@ -93,8 +92,33 @@ def test_multi_identifier_login_for_admin_staff_and_customer_with_validation(
             assert data["user"]["role"] == expected_role
             assert data["access_token"]
 
-    # Customer / Admin / Staff validation errors for invalid email domain & non-10-digit WhatsApp
-    for bad_email in ["priya@", "priya@nodomain", "priya@.com", "@example.com"]:
+    # Username mode rejects '@' / email-format input
+    for bad_username in ["karthik@gmail.com", "@karthik", "priya.cust@billmymilk.com"]:
+        req_idx += 1
+        bad_u = client.post(
+            "/api/v1/auth/login",
+            json={
+                "identifier_type": "username",
+                "identifier": bad_username,
+                "password": cust_pw,
+            },
+            environ_base={"REMOTE_ADDR": f"10.20.0.{req_idx}"},
+        )
+        assert bad_u.status_code == 422, (bad_username, bad_u.get_json())
+        assert "not an email address" in str(bad_u.get_json())
+
+    # Email validation errors (including missing domain, trailing dot, double @, spaces, double dots)
+    for bad_email in [
+        "usergmail.com",
+        "user@",
+        "@gmail.com",
+        "user@gmail",
+        "user@gmail.",
+        "user@@gmail.com",
+        "user @gmail.com",
+        "user..test@gmail.com",
+        "user@gmail..com",
+    ]:
         req_idx += 1
         bad_e = client.post(
             "/api/v1/auth/login",
@@ -107,7 +131,8 @@ def test_multi_identifier_login_for_admin_staff_and_customer_with_validation(
         )
         assert bad_e.status_code == 422, (bad_email, bad_e.get_json())
 
-    for bad_phone in ["99223", "992233445", "99223344556", "99223abcde", "+449922334455"]:
+    # WhatsApp API boundary strictly requires exactly 10 numeric digits (rejects +91, 9 digits, 11 digits, alphas)
+    for bad_phone in ["987654321", "98765432101", "98765abc10", "+919922334455", "+91 99223 34455"]:
         req_idx += 1
         bad_p = client.post(
             "/api/v1/auth/login",

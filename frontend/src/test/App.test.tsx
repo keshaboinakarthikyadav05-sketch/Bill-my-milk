@@ -617,83 +617,166 @@ describe('Advanced Login System & Google Auth', () => {
 
     const selector = await screen.findByLabelText(/LOGIN USING/i);
     expect(selector).toHaveValue('username');
-    expect(screen.getByPlaceholderText('Enter your username.')).toBeInTheDocument();
+    const usernameInput = screen.getByPlaceholderText('Enter your username.');
+    expect(usernameInput).toBeInTheDocument();
     expect(screen.getByRole('separator', { name: /OR/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Continue with Google/i })).toBeDisabled();
 
-    // Switch to Email Address and test invalid domain rejection
-    await userEvent.selectOptions(selector, 'email');
-    const emailInput = screen.getByPlaceholderText('Enter your registered email address.');
-    await userEvent.type(emailInput, 'invalid@nodomain');
-    await userEvent.type(screen.getByPlaceholderText(/Enter your password/i), 'Pass@1234');
-    await userEvent.click(screen.getByRole('button', { name: /sign in/i }));
+    const passwordInput = screen.getByPlaceholderText(/Enter your password/i);
+    await userEvent.type(passwordInput, 'Pass@1234');
 
+    // Username mode rejects '@' / email addresses
+    await userEvent.type(usernameInput, 'karthik@gmail.com');
+    await userEvent.click(screen.getByRole('button', { name: /sign in/i }));
     expect(
-      await screen.findByText(/Enter a valid email address with a domain/i)
+      await screen.findByText(
+        /Please enter your username, not an email address\. Select Email Address to log in using your email\./i
+      )
     ).toBeInTheDocument();
     expect(postSpy).not.toHaveBeenCalled();
 
-    // Fix email and submit
+    // Switching Username -> Email clears identifier and validation error, keeps password unchanged
+    await userEvent.selectOptions(selector, 'email');
+    const emailInput = screen.getByPlaceholderText('Enter your registered email address.');
+    expect(emailInput).toHaveValue('');
+    expect(passwordInput).toHaveValue('Pass@1234');
+    expect(
+      screen.queryByText(/Please enter your username, not an email address/i)
+    ).not.toBeInTheDocument();
+
+    // Reject invalid email formats
+    for (const badEmail of [
+      'usergmail.com',
+      'user@',
+      '@gmail.com',
+      'user@gmail',
+      'user@gmail.',
+      'user@@gmail.com',
+      'user @gmail.com',
+    ]) {
+      await userEvent.clear(emailInput);
+      await userEvent.type(emailInput, badEmail);
+      await userEvent.click(screen.getByRole('button', { name: /sign in/i }));
+      expect(
+        await screen.findByText('Please enter a valid email address.')
+      ).toBeInTheDocument();
+      expect(postSpy).not.toHaveBeenCalled();
+    }
+
+    // Valid custom business domain email submits
     await userEvent.clear(emailInput);
-    await userEvent.type(emailInput, 'cust1@example.com');
+    await userEvent.type(emailInput, 'staff@company.co.in');
     await userEvent.click(screen.getByRole('button', { name: /sign in/i }));
 
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith('/auth/login', {
         identifier_type: 'email',
-        identifier: 'cust1@example.com',
+        identifier: 'staff@company.co.in',
         password: 'Pass@1234',
         portal: 'standard',
       });
     });
+  }, 15000);
 
-    // Return to login and test WhatsApp validation + +91 payload
-    postSpy.mockClear();
+  it('enforces 10-digit WhatsApp input, auto-clears identifier on dropdown change, and preserves password', async () => {
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({
+      data: {
+        access_token: 'tok-123',
+        user: {
+          id: 'u1',
+          full_name: 'Customer One',
+          username: 'cust1',
+          email: 'cust1@example.com',
+          mobile_number: '9876543210',
+          role: 'customer',
+          is_active: true,
+          must_change_password: false,
+          google_linked: false,
+          google_linked_at: null,
+        },
+      },
+    });
+
     window.history.pushState({}, '', '/login');
     render(<App />);
 
-    const waSelects = await screen.findAllByLabelText(/LOGIN USING/i);
-    const waSelector = waSelects[waSelects.length - 1];
+    const waSelector = await screen.findByLabelText(/LOGIN USING/i);
     await userEvent.selectOptions(waSelector, 'whatsapp');
-    const waInputs = screen.getAllByPlaceholderText('Enter your registered WhatsApp number.');
-    const waInput = waInputs[waInputs.length - 1];
-    const pwInputs = screen.getAllByPlaceholderText(/Enter your password/i);
-    const pwInput = pwInputs[pwInputs.length - 1];
-    const submitBtns = screen.getAllByRole('button', { name: /sign in/i });
-    const submitBtn = submitBtns[submitBtns.length - 1];
 
-    // Reject 5 digits
-    await userEvent.type(waInput, '98765');
+    const waInput = screen.getByPlaceholderText('Enter your 10-digit WhatsApp number.');
+    expect(waInput).toHaveAttribute('inputmode', 'numeric');
+    expect(waInput).toHaveAttribute('maxlength', '10');
+    expect(waInput).toHaveAttribute('pattern', '[0-9]{10}');
+
+    const pwInput = screen.getByPlaceholderText(/Enter your password/i);
+    const submitBtn = screen.getByRole('button', { name: /sign in/i });
+
+    // Empty WhatsApp error
     await userEvent.type(pwInput, 'Pass@1234');
     await userEvent.click(submitBtn);
     expect(
-      await screen.findByText(/WhatsApp number must be 10 digits/i)
+      await screen.findByText('Please enter your WhatsApp number.')
     ).toBeInTheDocument();
-    expect(postSpy).not.toHaveBeenCalled();
 
-    // Reject 11 digits (not +91 prefix)
-    await userEvent.clear(waInput);
-    await userEvent.type(waInput, '12345678901');
+    // Alphabet characters stripped
+    await userEvent.type(waInput, '98765abc10');
+    expect(waInput).toHaveValue('9876510');
     await userEvent.click(submitBtn);
     expect(
-      await screen.findByText(/WhatsApp number must be 10 digits/i)
+      await screen.findByText('WhatsApp number must contain exactly 10 digits.')
     ).toBeInTheDocument();
     expect(postSpy).not.toHaveBeenCalled();
 
-    // Accept +91 98765 43210
+    // 9 digits rejected
     await userEvent.clear(waInput);
-    await userEvent.type(waInput, '+91 98765 43210');
+    await userEvent.type(waInput, '987654321');
+    expect(waInput).toHaveValue('987654321');
+    await userEvent.click(submitBtn);
+    expect(
+      await screen.findByText('WhatsApp number must contain exactly 10 digits.')
+    ).toBeInTheDocument();
+
+    // '+' blocked in UI and >10 digits blocked
+    await userEvent.clear(waInput);
+    await userEvent.type(waInput, '+91');
+    expect(waInput).toHaveValue('91');
+    await userEvent.clear(waInput);
+    await userEvent.type(waInput, '98765432101');
+    expect(waInput).toHaveValue('9876543210');
+
+    // Switching WhatsApp -> Username clears phone number & error while preserving password
+    await userEvent.selectOptions(waSelector, 'username');
+    const resetUsernameInput = screen.getByPlaceholderText('Enter your username.');
+    expect(resetUsernameInput).toHaveValue('');
+    expect(pwInput).toHaveValue('Pass@1234');
+    expect(
+      screen.queryByText('WhatsApp number must contain exactly 10 digits.')
+    ).not.toBeInTheDocument();
+
+    // Switch Username -> Email -> WhatsApp clears cleanly and submits valid 10-digit WhatsApp
+    await userEvent.type(resetUsernameInput, 'karthik05');
+    await userEvent.selectOptions(waSelector, 'email');
+    const emailInput2 = screen.getByPlaceholderText('Enter your registered email address.');
+    expect(emailInput2).toHaveValue('');
+    await userEvent.type(emailInput2, 'user@gmail.com');
+
+    await userEvent.selectOptions(waSelector, 'whatsapp');
+    const waInput2 = screen.getByPlaceholderText('Enter your 10-digit WhatsApp number.');
+    expect(waInput2).toHaveValue('');
+    expect(pwInput).toHaveValue('Pass@1234');
+
+    await userEvent.type(waInput2, '9876543210');
     await userEvent.click(submitBtn);
 
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith('/auth/login', {
         identifier_type: 'whatsapp',
-        identifier: '+91 98765 43210',
+        identifier: '9876543210',
         password: 'Pass@1234',
         portal: 'standard',
       });
     });
-  });
+  }, 15000);
 
   it('invokes POST /auth/google when configured Google Sign-In callback returns credential', async () => {
     vi.stubEnv('VITE_GOOGLE_CLIENT_ID', 'test-client-id.apps.googleusercontent.com');

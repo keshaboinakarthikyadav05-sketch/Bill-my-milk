@@ -2,7 +2,9 @@ import re
 
 PHONE_RE = re.compile(r"^\+?[0-9]{10,15}$")
 TEN_DIGIT_RE = re.compile(r"^[0-9]{10}$")
-EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$")
+EMAIL_LOCAL_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]+$")
+DOMAIN_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+TLD_RE = re.compile(r"^[A-Za-z]{2,63}$")
 
 
 def normalize_email(raw_email: str | None) -> str:
@@ -11,7 +13,50 @@ def normalize_email(raw_email: str | None) -> str:
 
 def is_valid_email(raw_email: str | None) -> bool:
     cleaned = normalize_email(raw_email)
-    return bool(cleaned and len(cleaned) <= 160 and EMAIL_RE.match(cleaned))
+    if not cleaned or len(cleaned) > 160 or re.search(r"\s", cleaned):
+        return False
+    if cleaned.count("@") != 1:
+        return False
+    local, domain = cleaned.split("@", 1)
+    if (
+        not local
+        or len(local) > 64
+        or local.startswith(".")
+        or local.endswith(".")
+        or ".." in local
+        or not EMAIL_LOCAL_RE.match(local)
+    ):
+        return False
+    if (
+        not domain
+        or len(domain) > 253
+        or domain.startswith(".")
+        or domain.endswith(".")
+        or ".." in domain
+    ):
+        return False
+    labels = domain.split(".")
+    if len(labels) < 2:
+        return False
+    if any(not DOMAIN_LABEL_RE.match(label) for label in labels):
+        return False
+    return bool(TLD_RE.match(labels[-1]))
+
+
+def validate_login_whatsapp_number(
+    raw_phone: str | None,
+) -> tuple[str | None, list[str], str | None]:
+    """
+    Validate exact 10-digit WhatsApp input at the login API boundary, then
+    expand canonical (+91, 91, 10-digit) variants for matching existing DB rows.
+    """
+    val = (raw_phone or "").strip()
+    if not val:
+        return None, [], "Please enter your WhatsApp number."
+    if not TEN_DIGIT_RE.match(val):
+        return None, [], "WhatsApp number must contain exactly 10 digits."
+    e164 = f"+91{val}"
+    return e164, [e164, f"91{val}", val], None
 
 
 def normalize_phone(raw_phone: str | None) -> str:
