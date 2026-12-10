@@ -82,6 +82,7 @@ class StaffProfile(db.Model):
             "id": str(self.id),
             "user_id": str(self.user_id),
             "username": self.user.username if self.user else None,
+            "email": self.user.email if self.user else None,
             "full_name": self.full_name,
             "phone": self.phone,
             "address": self.address,

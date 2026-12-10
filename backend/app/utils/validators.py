@@ -1,6 +1,17 @@
 import re
 
 PHONE_RE = re.compile(r"^\+?[0-9]{10,15}$")
+TEN_DIGIT_RE = re.compile(r"^[0-9]{10}$")
+EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$")
+
+
+def normalize_email(raw_email: str | None) -> str:
+    return (raw_email or "").strip().lower()
+
+
+def is_valid_email(raw_email: str | None) -> bool:
+    cleaned = normalize_email(raw_email)
+    return bool(cleaned and len(cleaned) <= 160 and EMAIL_RE.match(cleaned))
 
 
 def normalize_phone(raw_phone: str | None) -> str:
@@ -16,6 +27,80 @@ def normalize_phone(raw_phone: str | None) -> str:
 def is_valid_phone(raw_phone: str | None) -> bool:
     normalized = normalize_phone(raw_phone)
     return bool(PHONE_RE.match(normalized))
+
+
+def normalize_indian_e164_phone(
+    raw_phone: str | None,
+) -> tuple[str | None, list[str], str | None]:
+    """
+    Validate and normalize a WhatsApp phone number to E.164 (+91XXXXXXXXXX), enforcing
+    an exact 10-digit subscriber number (optional +91 / 91 Indian prefix).
+    Returns (e164, lookup_variants, error_message).
+    """
+    cleaned = normalize_phone(raw_phone)
+    if not cleaned:
+        return None, [], "WhatsApp phone number is required."
+
+    if cleaned.startswith("+"):
+        digits = cleaned[1:]
+        if not digits.isdigit():
+            return (
+                None,
+                [],
+                "WhatsApp phone number must contain only digits (optional +91 prefix).",
+            )
+        if not (digits.startswith("91") and len(digits) == 12):
+            return (
+                None,
+                [],
+                "WhatsApp phone number must be 10 digits (optional +91 prefix).",
+            )
+        local_10 = digits[2:]
+    else:
+        if not cleaned.isdigit():
+            return (
+                None,
+                [],
+                "WhatsApp phone number must contain only digits (optional +91 prefix).",
+            )
+        if len(cleaned) == 10:
+            local_10 = cleaned
+        elif len(cleaned) == 12 and cleaned.startswith("91"):
+            local_10 = cleaned[2:]
+        else:
+            return (
+                None,
+                [],
+                "WhatsApp phone number must be 10 digits (optional +91 prefix).",
+            )
+
+    if not TEN_DIGIT_RE.match(local_10):
+        return (
+            None,
+            [],
+            "WhatsApp phone number must be 10 digits (optional +91 prefix).",
+        )
+
+    e164 = f"+91{local_10}"
+    variants = [e164, f"91{local_10}", local_10]
+    return e164, variants, None
+
+
+def phone_lookup_variants(raw_phone: str | None) -> list[str]:
+    """Return canonical E.164 and legacy digit variants for duplicate/lookup matching."""
+    e164, variants, _ = normalize_indian_e164_phone(raw_phone)
+    if variants:
+        return variants
+    cleaned = normalize_phone(raw_phone)
+    if not cleaned:
+        return []
+    digits = "".join(ch for ch in cleaned if ch.isdigit())
+    out = [cleaned]
+    if digits and digits != cleaned:
+        out.append(digits)
+    if digits and f"+{digits}" not in out:
+        out.append(f"+{digits}")
+    return out
 
 
 def to_whatsapp_e164_digits(raw_phone: str | None, default_country_code: str = "91") -> str:

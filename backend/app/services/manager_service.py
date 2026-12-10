@@ -2,6 +2,7 @@ import uuid
 import sqlalchemy as sa
 from flask import request
 from extensions import db
+from app.models.dairy import Customer, StaffProfile
 from app.models.user import ManagerActivityLog, User, UserSession
 from app.services.audit_service import record_audit_log
 from app.utils.passwords import (
@@ -11,7 +12,7 @@ from app.utils.passwords import (
 )
 from app.utils.responses import paginate_query
 from app.utils.timezone import utc_now
-from app.utils.validators import is_valid_phone, normalize_phone
+from app.utils.validators import is_valid_phone, normalize_phone, phone_lookup_variants
 
 
 def _client_ip() -> str | None:
@@ -127,6 +128,23 @@ def create_admin_by_manager(payload: dict, manager_user_id: uuid.UUID) -> User:
     )
     if dup_email is not None:
         raise ValueError(f"Email '{email}' is already registered.")
+
+    variants = phone_lookup_variants(mobile_number)
+    if variants:
+        dup_phone_user = db.session.scalar(
+            sa.select(User)
+            .outerjoin(StaffProfile, StaffProfile.user_id == User.id)
+            .outerjoin(Customer, Customer.user_id == User.id)
+            .where(
+                sa.or_(
+                    User.mobile_number.in_(variants),
+                    StaffProfile.phone.in_(variants),
+                    Customer.whatsapp_number.in_(variants),
+                )
+            )
+        )
+        if dup_phone_user is not None:
+            raise ValueError("This mobile number is already registered with another account.")
 
     admin = User(
         username=username,

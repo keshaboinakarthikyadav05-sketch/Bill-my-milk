@@ -12,7 +12,13 @@ from app.utils.passwords import (
     validate_password_strength,
 )
 from app.utils.timezone import business_today, utc_now
-from app.utils.validators import is_valid_phone, normalize_phone
+from app.utils.validators import (
+    is_valid_email,
+    is_valid_phone,
+    normalize_email,
+    normalize_phone,
+    phone_lookup_variants,
+)
 
 
 def create_staff(payload: dict, actor_user_id: uuid.UUID) -> tuple[StaffProfile, str]:
@@ -33,6 +39,34 @@ def create_staff(payload: dict, actor_user_id: uuid.UUID) -> tuple[StaffProfile,
     if dup_phone is not None:
         raise ValueError("A staff member with this phone number already exists.")
 
+    phone_variants = phone_lookup_variants(phone)
+    if phone_variants:
+        dup_phone_user = db.session.scalar(
+            sa.select(User)
+            .outerjoin(StaffProfile, StaffProfile.user_id == User.id)
+            .outerjoin(Customer, Customer.user_id == User.id)
+            .where(
+                sa.or_(
+                    User.mobile_number.in_(phone_variants),
+                    StaffProfile.phone.in_(phone_variants),
+                    Customer.whatsapp_number.in_(phone_variants),
+                )
+            )
+        )
+        if dup_phone_user is not None:
+            raise ValueError("This phone number is already registered with another account.")
+
+    email_val: str | None = None
+    if payload.get("email"):
+        email_val = normalize_email(payload["email"])
+        if not is_valid_email(email_val):
+            raise ValueError("Staff email address is invalid.")
+        dup_email = db.session.scalar(
+            sa.select(User).where(sa.func.lower(User.email) == email_val)
+        )
+        if dup_email is not None:
+            raise ValueError("This email address is already registered with another account.")
+
     initial_password = payload.get("initial_password")
     if initial_password:
         valid, err = validate_password_strength(initial_password)
@@ -45,6 +79,8 @@ def create_staff(payload: dict, actor_user_id: uuid.UUID) -> tuple[StaffProfile,
     user = User(
         username=username,
         display_name=payload["full_name"].strip(),
+        email=email_val,
+        mobile_number=phone,
         role="staff",
         password_hash=hash_password(temp_password),
         must_change_password=True,
@@ -98,9 +134,48 @@ def update_staff(
                     StaffProfile.phone == phone, StaffProfile.id != staff.id
                 )
             )
-            if dup is not None:
-                raise ValueError("Another staff member already uses this phone number.")
+            phone_variants = phone_lookup_variants(phone)
+            dup_other = db.session.scalar(
+                sa.select(User)
+                .outerjoin(Customer, Customer.user_id == User.id)
+                .where(
+                    User.id != staff.user_id,
+                    sa.or_(
+                        User.mobile_number.in_(phone_variants),
+                        Customer.whatsapp_number.in_(phone_variants),
+                    ),
+                )
+            )
+            if dup is not None or dup_other is not None:
+                raise ValueError("Another account already uses this phone number.")
             staff.phone = phone
+            if staff.user:
+                staff.user.mobile_number = phone
+
+    if "email" in payload:
+        raw_email = (payload.get("email") or "").strip()
+        if not raw_email:
+            if staff.user and staff.user.email is not None:
+                staff.user.email = None
+                staff.user.google_sub = None
+                staff.user.google_linked_at = None
+        else:
+            email_val = normalize_email(raw_email)
+            if not is_valid_email(email_val):
+                raise ValueError("Staff email address is invalid.")
+            dup_email = db.session.scalar(
+                sa.select(User).where(
+                    sa.func.lower(User.email) == email_val,
+                    User.id != staff.user_id,
+                )
+            )
+            if dup_email is not None:
+                raise ValueError("Another account already uses this email address.")
+            if staff.user:
+                if normalize_email(staff.user.email) != email_val:
+                    staff.user.google_sub = None
+                    staff.user.google_linked_at = None
+                staff.user.email = email_val
 
     if "full_name" in payload:
         staff.full_name = payload["full_name"].strip()

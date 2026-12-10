@@ -175,6 +175,7 @@ class BaseConfig:
     ADMIN_INITIAL_USERNAME = os.environ.get("ADMIN_INITIAL_USERNAME", "Karthik")
     ADMIN_INITIAL_PASSWORD = os.environ.get("ADMIN_INITIAL_PASSWORD", "")
     ADMIN_SETUP_TOKEN = os.environ.get("ADMIN_SETUP_TOKEN", "")
+    GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
 
     MAX_CONTENT_LENGTH = 10 * 1024 * 1024  # 10 MB request cap
 

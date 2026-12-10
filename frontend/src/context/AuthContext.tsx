@@ -18,17 +18,19 @@ import {
   SESSION_HINT_KEY,
   setSessionTokens,
 } from '../services/api';
-import { User } from '../types';
+import { LoginIdentifierType, User } from '../types';
 
 interface AuthContextValue {
   user: User | null;
   loading: boolean;
   sessionError: string | null;
   login: (
-    username: string,
+    identifier: string,
     password: string,
-    portal?: 'standard' | 'manager'
+    portal?: 'standard' | 'manager',
+    identifierType?: LoginIdentifierType
   ) => Promise<User>;
+  loginWithGoogle: (credential: string) => Promise<User>;
   completeAuthSession: (payload: {
     access_token: string;
     csrf_token: string;
@@ -157,16 +159,38 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const login = useCallback(
     async (
-      username: string,
+      identifier: string,
       password: string,
-      portal: 'standard' | 'manager' = 'standard'
+      portal: 'standard' | 'manager' = 'standard',
+      identifierType?: LoginIdentifierType
     ): Promise<User> => {
       const endpoint = portal === 'manager' ? '/auth/manager/login' : '/auth/login';
-      const resp = await api.post(endpoint, { username, password, portal });
+      const payload = identifierType
+        ? { identifier_type: identifierType, identifier, password, portal }
+        : { username: identifier, password, portal };
+      const resp = await api.post(endpoint, payload);
       const data = resp.data?.data;
       if (!data?.access_token || !data?.user) {
         throw new Error(
           'Unexpected response from authentication server. Please verify the API configuration and try again.'
+        );
+      }
+      return completeAuthSession({
+        access_token: data.access_token,
+        csrf_token: data.csrf_token,
+        user: data.user as User,
+      });
+    },
+    [completeAuthSession]
+  );
+
+  const loginWithGoogle = useCallback(
+    async (credential: string): Promise<User> => {
+      const resp = await api.post('/auth/google', { credential, portal: 'standard' });
+      const data = resp.data?.data;
+      if (!data?.access_token || !data?.user) {
+        throw new Error(
+          'Unexpected response from Google authentication server. Please try again.'
         );
       }
       return completeAuthSession({
@@ -220,6 +244,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       loading,
       sessionError,
       login,
+      loginWithGoogle,
       completeAuthSession,
       logout,
       changePassword,
@@ -231,6 +256,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       loading,
       sessionError,
       login,
+      loginWithGoogle,
       completeAuthSession,
       logout,
       changePassword,

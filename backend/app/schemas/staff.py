@@ -4,6 +4,7 @@ from marshmallow import Schema, fields, validate
 class StaffCreateSchema(Schema):
     full_name = fields.String(required=True, validate=validate.Length(min=2, max=120))
     username = fields.String(required=True, validate=validate.Length(min=3, max=80))
+    email = fields.String(required=False, allow_none=True, validate=validate.Length(max=160))
     phone = fields.String(required=True, validate=validate.Length(min=10, max=20))
     address = fields.String(required=False, allow_none=True, validate=validate.Length(max=500))
     assigned_area = fields.String(
@@ -19,6 +20,7 @@ class StaffCreateSchema(Schema):
 
 class StaffUpdateSchema(Schema):
     full_name = fields.String(validate=validate.Length(min=2, max=120))
+    email = fields.String(allow_none=True, validate=validate.Length(max=160))
     phone = fields.String(validate=validate.Length(min=10, max=20))
     address = fields.String(allow_none=True, validate=validate.Length(max=500))
     assigned_area = fields.String(allow_none=True, validate=validate.Length(max=120))

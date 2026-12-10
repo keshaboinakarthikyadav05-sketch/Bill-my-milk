@@ -16,15 +16,31 @@ from flask_jwt_extended import (
     unset_jwt_cookies,
 )
 from extensions import db, limiter
+from app.models.dairy import Customer, StaffProfile
 from app.models.user import ManagerActivityLog, User, UserSession
 from app.permissions.decorators import auth_required
 from app.schemas import validate_payload
-from app.schemas.auth import AdminSetupSchema, ChangePasswordSchema, LoginSchema
+from app.schemas.auth import (
+    AdminSetupSchema,
+    ChangePasswordSchema,
+    GoogleAuthSchema,
+    LoginSchema,
+)
 from app.schemas.manager import ManagerRecoveryRequestSchema
 from app.services.audit_service import record_audit_log
 from app.services.bootstrap_service import (
     ensure_default_milk_types,
     ensure_default_settings,
+)
+from app.services.google_auth_service import (
+    GoogleAuthError,
+    authenticate_with_google,
+    link_google_account_for_user,
+)
+from app.utils.validators import (
+    is_valid_email,
+    normalize_email,
+    normalize_indian_e164_phone,
 )
 from app.utils.passwords import (
     hash_password,
@@ -111,29 +127,100 @@ def _build_user_context(user: User) -> dict:
     return data
 
 
-def _authenticate_user_for_login(
-    username_or_email: str, password: str, *, portal: str | None = None
-):
-    ident = username_or_email.strip().lower()
-    user = db.session.scalar(
-        sa.select(User)
-        .options(
-            joinedload(User.customer_profile),
-            joinedload(User.staff_profile),
-            joinedload(User.creator),
-        )
-        .where(
-            sa.or_(
-                sa.func.lower(User.username) == ident,
-                sa.and_(User.email.isnot(None), sa.func.lower(User.email) == ident),
-            )
-        )
+def _resolve_user_for_login(
+    raw_identifier: str, *, identifier_type: str | None = None
+) -> tuple[User | None, tuple | None]:
+    ident = raw_identifier.strip()
+    base_query = sa.select(User).options(
+        joinedload(User.customer_profile),
+        joinedload(User.staff_profile),
+        joinedload(User.creator),
     )
+
+    if identifier_type == "username":
+        matches = list(
+            db.session.scalars(
+                base_query.where(sa.func.lower(User.username) == ident.lower())
+            ).all()
+        )
+    elif identifier_type == "email":
+        if not is_valid_email(ident):
+            return None, error_response(
+                "Enter a valid email address with domain (e.g., user@example.com).",
+                422,
+                "INVALID_EMAIL",
+            )
+        email_lower = normalize_email(ident)
+        matches = list(
+            db.session.scalars(
+                base_query.where(
+                    User.email.isnot(None),
+                    sa.func.lower(User.email) == email_lower,
+                )
+            ).all()
+        )
+    elif identifier_type == "whatsapp":
+        _, variants, phone_err = normalize_indian_e164_phone(ident)
+        if phone_err:
+            return None, error_response(phone_err, 422, "INVALID_PHONE")
+        matches = list(
+            db.session.scalars(
+                base_query.outerjoin(StaffProfile, StaffProfile.user_id == User.id)
+                .outerjoin(Customer, Customer.user_id == User.id)
+                .where(
+                    sa.or_(
+                        User.mobile_number.in_(variants),
+                        StaffProfile.phone.in_(variants),
+                        Customer.whatsapp_number.in_(variants),
+                    )
+                )
+                .distinct()
+            ).all()
+        )
+    else:
+        ident_lower = ident.lower()
+        matches = list(
+            db.session.scalars(
+                base_query.where(
+                    sa.or_(
+                        sa.func.lower(User.username) == ident_lower,
+                        sa.and_(
+                            User.email.isnot(None),
+                            sa.func.lower(User.email) == ident_lower,
+                        ),
+                    )
+                )
+            ).all()
+        )
+
+    if len(matches) > 1:
+        return None, error_response(
+            "Multiple accounts match this identifier. Please sign in with your username or contact your administrator.",
+            409,
+            "AMBIGUOUS_IDENTIFIER",
+        )
+    return (matches[0] if matches else None), None
+
+
+def _authenticate_user_for_login(
+    username_or_email: str,
+    password: str,
+    *,
+    identifier_type: str | None = None,
+    portal: str | None = None,
+):
+    user, lookup_err = _resolve_user_for_login(
+        username_or_email, identifier_type=identifier_type
+    )
+    if lookup_err is not None:
+        return None, lookup_err
     now = utc_now()
 
     if user is None:
         return None, error_response(
-            "Invalid username or password.", 401, "INVALID_CREDENTIALS"
+            "Invalid credentials. Please check your login details and try again.",
+            401,
+            "INVALID_CREDENTIALS",
         )
 
     if portal == "manager" and user.role != "manager":
@@ -251,20 +338,107 @@ def _authenticate_user_for_login(
 @limiter.limit("15 per minute")
 def login():
     data = validate_payload(LoginSchema, request.get_json(silent=True))
+    ident_value = (data.get("identifier") or data.get("username") or "").strip()
     resp, err = _authenticate_user_for_login(
-        data["username"], data["password"], portal=data.get("portal")
+        ident_value,
+        data["password"],
+        identifier_type=data.get("identifier_type"),
+        portal=data.get("portal"),
     )
     if err is not None:
         return err
     return resp, 200
 
 
+@auth_bp.post("/google")
+@limiter.limit("20 per minute")
+def google_login():
+    data = validate_payload(GoogleAuthSchema, request.get_json(silent=True))
+    if data.get("portal") == "manager":
+        return error_response(
+            "Manager accounts must sign in through the dedicated Manager Login page.",
+            403,
+            "MANAGER_PORTAL_REQUIRED",
+        )
+
+    try:
+        user, newly_linked = authenticate_with_google(data["credential"])
+    except GoogleAuthError as exc:
+        db.session.rollback()
+        return error_response(exc.message, exc.status_code, exc.code)
+
+    user.failed_login_attempts = 0
+    user.locked_until = None
+    user.last_login_at = utc_now()
+    access_token, refresh_token, csrf_token, _ = _issue_session_tokens(user)
+
+    if newly_linked:
+        record_audit_log(
+            action="auth.google_linked",
+            entity_type="user",
+            entity_id=str(user.id),
+            actor_user_id=user.id,
+            actor_role=user.role,
+        )
+    record_audit_log(
+        action="auth.google_login",
+        entity_type="user",
+        entity_id=str(user.id),
+        actor_user_id=user.id,
+        actor_role=user.role,
+    )
+    db.session.commit()
+
+    resp = jsonify(
+        {
+            "success": True,
+            "data": {
+                "access_token": access_token,
+                "csrf_token": csrf_token,
+                "must_change_password": user.must_change_password,
+                "user": _build_user_context(user),
+            },
+        }
+    )
+    set_refresh_cookies(resp, refresh_token)
+    return resp, 200
+
+
+@auth_bp.post("/google/link")
+@auth_required()
+@limiter.limit("10 per minute")
+def link_google_account():
+    data = validate_payload(GoogleAuthSchema, request.get_json(silent=True))
+    try:
+        user = link_google_account_for_user(g.current_user, data["credential"])
+    except GoogleAuthError as exc:
+        db.session.rollback()
+        return error_response(exc.message, exc.status_code, exc.code)
+
+    record_audit_log(
+        action="auth.google_linked",
+        entity_type="user",
+        entity_id=str(user.id),
+        actor_user_id=user.id,
+        actor_role=user.role,
+    )
+    db.session.commit()
+    return success_response(
+        data={"user": _build_user_context(user)},
+        message="Google account linked successfully.",
+    )
+
+
 @auth_bp.post("/manager/login")
 @limiter.limit("15 per minute")
 def manager_login():
     data = validate_payload(LoginSchema, request.get_json(silent=True))
+    ident_value = (data.get("identifier") or data.get("username") or "").strip()
     resp, err = _authenticate_user_for_login(
-        data["username"], data["password"], portal="manager"
+        ident_value,
+        data["password"],
+        identifier_type=data.get("identifier_type"),
+        portal="manager",
     )
     if err is not None:
         return err

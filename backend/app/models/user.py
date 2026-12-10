@@ -34,6 +34,8 @@ class User(db.Model):
     locked_until = db.Column(sa.DateTime(timezone=True), nullable=True)
     last_login_at = db.Column(sa.DateTime(timezone=True), nullable=True)
     password_changed_at = db.Column(sa.DateTime(timezone=True), nullable=True)
+    google_sub = db.Column(sa.String(128), nullable=True)
+    google_linked_at = db.Column(sa.DateTime(timezone=True), nullable=True)
     created_at = db.Column(sa.DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at = db.Column(
         sa.DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
@@ -61,6 +63,12 @@ class User(db.Model):
             unique=True,
             postgresql_where=email.isnot(None),
         ),
+        sa.Index(
+            "uq_users_google_sub",
+            "google_sub",
+            unique=True,
+            postgresql_where=google_sub.isnot(None),
+        ),
     )
 
     @property
@@ -84,6 +92,10 @@ class User(db.Model):
             "is_active": self.is_active,
             "created_by": str(self.created_by) if self.created_by else None,
             "created_by_name": self.creator.display_name if self.creator else None,
+            "google_linked": bool(self.google_sub),
+            "google_linked_at": (
+                self.google_linked_at.isoformat() if self.google_linked_at else None
+            ),
             "last_login_at": self.last_login_at.isoformat() if self.last_login_at else None,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,

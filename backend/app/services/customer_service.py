@@ -22,7 +22,13 @@ from app.utils.passwords import (
     hash_password,
 )
 from app.utils.timezone import business_today, utc_now
-from app.utils.validators import is_valid_phone, normalize_phone
+from app.utils.validators import (
+    is_valid_email,
+    is_valid_phone,
+    normalize_email,
+    normalize_phone,
+    phone_lookup_variants,
+)
 
 
 def _next_customer_code() -> str:
@@ -216,6 +222,7 @@ def serialize_customers_bulk(
             "user_id": str(customer.user_id),
             "customer_code": customer.customer_code,
             "username": user_obj.username if user_obj else customer.whatsapp_number,
+            "email": user_obj.email if user_obj else None,
             "full_name": customer.full_name,
             "whatsapp_number": customer.whatsapp_number,
             "alternate_phone": customer.alternate_phone,
@@ -283,6 +290,34 @@ def create_customer(payload: dict, actor_user_id: uuid.UUID) -> tuple[Customer, 
             )
         raise ValueError("A customer with this WhatsApp number already exists.")
 
+    phone_variants = phone_lookup_variants(whatsapp)
+    if phone_variants:
+        dup_phone_user = db.session.scalar(
+            sa.select(User)
+            .outerjoin(StaffProfile, StaffProfile.user_id == User.id)
+            .outerjoin(Customer, Customer.user_id == User.id)
+            .where(
+                sa.or_(
+                    User.mobile_number.in_(phone_variants),
+                    StaffProfile.phone.in_(phone_variants),
+                    Customer.whatsapp_number.in_(phone_variants),
+                )
+            )
+        )
+        if dup_phone_user is not None:
+            raise ValueError("This WhatsApp number is already registered with another account.")
+
+    email_val: str | None = None
+    if payload.get("email"):
+        email_val = normalize_email(payload["email"])
+        if not is_valid_email(email_val):
+            raise ValueError("Customer email address is invalid.")
+        dup_email = db.session.scalar(
+            sa.select(User).where(sa.func.lower(User.email) == email_val)
+        )
+        if dup_email is not None:
+            raise ValueError("This email address is already registered with another account.")
+
     existing_user = db.session.scalar(
         sa.select(User).where(sa.func.lower(User.username) == whatsapp.lower())
     )
@@ -299,6 +334,8 @@ def create_customer(payload: dict, actor_user_id: uuid.UUID) -> tuple[Customer, 
     user = User(
         username=whatsapp,
         display_name=payload["full_name"].strip(),
+        email=email_val,
+        mobile_number=whatsapp,
         role="customer",
         password_hash=hash_password(temp_password),
         must_change_password=True,
@@ -395,10 +432,17 @@ def update_customer(
                     Customer.whatsapp_number == whatsapp, Customer.id != customer.id
                 )
             )
+            phone_variants = phone_lookup_variants(whatsapp)
             dup_user = db.session.scalar(
-                sa.select(User).where(
-                    sa.func.lower(User.username) == whatsapp.lower(),
+                sa.select(User)
+                .outerjoin(StaffProfile, StaffProfile.user_id == User.id)
+                .where(
                     User.id != customer.user_id,
+                    sa.or_(
+                        sa.func.lower(User.username) == whatsapp.lower(),
+                        User.mobile_number.in_(phone_variants),
+                        StaffProfile.phone.in_(phone_variants),
+                    ),
                 )
             )
             if dup_cust or dup_user:
@@ -406,6 +450,32 @@ def update_customer(
             customer.whatsapp_number = whatsapp
             if customer.user:
                 customer.user.username = whatsapp
+                customer.user.mobile_number = whatsapp
+
+    if "email" in payload:
+        raw_email = (payload.get("email") or "").strip()
+        if not raw_email:
+            if customer.user and customer.user.email is not None:
+                customer.user.email = None
+                customer.user.google_sub = None
+                customer.user.google_linked_at = None
+        else:
+            email_val = normalize_email(raw_email)
+            if not is_valid_email(email_val):
+                raise ValueError("Customer email address is invalid.")
+            dup_email = db.session.scalar(
+                sa.select(User).where(
+                    sa.func.lower(User.email) == email_val,
+                    User.id != customer.user_id,
+                )
+            )
+            if dup_email is not None:
+                raise ValueError("This email address is already used by another account.")
+            if customer.user:
+                if normalize_email(customer.user.email) != email_val:
+                    customer.user.google_sub = None
+                    customer.user.google_linked_at = None
+                customer.user.email = email_val
 
     if "alternate_phone" in payload:
         alt = normalize_phone(payload.get("alternate_phone")) or None

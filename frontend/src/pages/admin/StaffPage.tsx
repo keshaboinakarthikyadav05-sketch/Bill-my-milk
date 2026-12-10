@@ -28,6 +28,7 @@ export const StaffPage: React.FC = () => {
   const [form, setForm] = useState({
     full_name: '',
     username: '',
+    email: '',
     phone: '',
     address: '',
     assigned_area: '',
@@ -61,6 +62,7 @@ export const StaffPage: React.FC = () => {
     setForm({
       full_name: '',
       username: '',
+      email: '',
       phone: '',
       address: '',
       assigned_area: '',
@@ -76,6 +78,7 @@ export const StaffPage: React.FC = () => {
     setForm({
       full_name: s.full_name,
       username: s.username,
+      email: s.email || '',
       phone: s.phone,
       address: s.address || '',
       assigned_area: s.assigned_area || '',
@@ -92,6 +95,7 @@ export const StaffPage: React.FC = () => {
       if (editing) {
         await api.patch(`/staff/${editing.id}`, {
           full_name: form.full_name,
+          email: form.email.trim() || null,
           phone: form.phone,
           address: form.address || null,
           assigned_area: form.assigned_area || null,
@@ -105,6 +109,7 @@ export const StaffPage: React.FC = () => {
         const resp = await api.post('/staff', {
           full_name: form.full_name,
           username: form.username,
+          email: form.email.trim() || null,
           phone: form.phone,
           address: form.address || null,
           assigned_area: form.assigned_area || null,
@@ -336,6 +341,18 @@ export const StaffPage: React.FC = () => {
                 className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
               />
             </div>
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-slate-700">
+              Email Address (Optional — enables Email &amp; Google login)
+            </label>
+            <input
+              type="email"
+              value={form.email}
+              onChange={(e) => setForm({ ...form, email: e.target.value })}
+              placeholder="staff@example.com"
+              className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            />
           </div>
           <div>
             <label className="block text-xs font-semibold text-slate-700">Assigned Area</label>

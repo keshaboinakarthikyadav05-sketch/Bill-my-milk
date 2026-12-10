@@ -1,4 +1,5 @@
 export type UserRole = 'manager' | 'admin' | 'staff' | 'customer';
+export type LoginIdentifierType = 'username' | 'email' | 'whatsapp';
 
 export interface User {
   id: string;
@@ -12,6 +13,8 @@ export interface User {
   is_active: boolean;
   created_by?: string | null;
   created_by_name?: string | null;
+  google_linked?: boolean;
+  google_linked_at?: string | null;
   last_login_at: string | null;
   created_at: string | null;
   updated_at?: string | null;
@@ -52,6 +55,7 @@ export interface Customer {
   user_id: string;
   customer_code: string;
   username: string;
+  email?: string | null;
   full_name: string;
   whatsapp_number: string;
   alternate_phone: string | null;
@@ -113,6 +117,7 @@ export interface StaffMember {
   id: string;
   user_id: string;
   username: string;
+  email?: string | null;
   full_name: string;
   phone: string;
   address: string | null;

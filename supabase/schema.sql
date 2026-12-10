@@ -700,5 +700,15 @@ CREATE INDEX ix_user_sessions_active_user ON user_sessions (user_id) WHERE revok
 
 UPDATE alembic_version SET version_num='79b909306111' WHERE alembic_version.version_num = '20b163c3c928';
 
+-- Running upgrade 79b909306111 -> 7c4f3a07319e
+
+ALTER TABLE users ADD COLUMN google_sub VARCHAR(128);
+
+ALTER TABLE users ADD COLUMN google_linked_at TIMESTAMP WITH TIME ZONE;
+
+CREATE UNIQUE INDEX uq_users_google_sub ON users (google_sub) WHERE google_sub IS NOT NULL;
+
+UPDATE alembic_version SET version_num='7c4f3a07319e' WHERE alembic_version.version_num = '79b909306111';
+
 COMMIT;
 

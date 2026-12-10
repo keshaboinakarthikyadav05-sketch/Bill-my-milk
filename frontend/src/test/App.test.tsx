@@ -52,7 +52,7 @@ describe('LoginPage & ManagerPortal validation, branding, and session persistenc
     await userEvent.click(submitBtn);
 
     expect(
-      await screen.findByText(/Username, email, or WhatsApp number is required/i)
+      await screen.findByText(/Username is required\./i)
     ).toBeInTheDocument();
     expect(await screen.findByText(/Password is required/i)).toBeInTheDocument();
   });
@@ -350,7 +350,7 @@ describe('Production API URL normalization & user-friendly login error messages'
     window.history.pushState({}, '', '/login');
     render(<App />);
     await userEvent.type(
-      await screen.findByPlaceholderText(/Enter username or 10-digit WhatsApp/i),
+      await screen.findByPlaceholderText(/Enter your username\./i),
       'test_admin'
     );
     await userEvent.type(screen.getByPlaceholderText(/Enter your password/i), 'WrongPass1');
@@ -589,5 +589,166 @@ describe('StaffDailyRoutePage workflow (add between, reorder, remove safely, dai
     await waitFor(() =>
       expect(deleteSpy).toHaveBeenCalledWith('/staff-portal/route/items/item-a')
     );
+  });
+});
+
+describe('Advanced Login System & Google Auth', () => {
+  it('switches LOGIN USING dropdown across username, email, and WhatsApp with strict validation and payloads', async () => {
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({
+      data: {
+        access_token: 'tok-123',
+        user: {
+          id: 'u1',
+          full_name: 'Customer One',
+          username: 'cust1',
+          email: 'cust1@example.com',
+          mobile_number: '9876543210',
+          role: 'customer',
+          is_active: true,
+          must_change_password: false,
+          google_linked: false,
+          google_linked_at: null,
+        },
+      },
+    });
+
+    window.history.pushState({}, '', '/login');
+    render(<App />);
+
+    const selector = await screen.findByLabelText(/LOGIN USING/i);
+    expect(selector).toHaveValue('username');
+    expect(screen.getByPlaceholderText('Enter your username.')).toBeInTheDocument();
+    expect(screen.getByRole('separator', { name: /OR/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Continue with Google/i })).toBeDisabled();
+
+    // Switch to Email Address and test invalid domain rejection
+    await userEvent.selectOptions(selector, 'email');
+    const emailInput = screen.getByPlaceholderText('Enter your registered email address.');
+    await userEvent.type(emailInput, 'invalid@nodomain');
+    await userEvent.type(screen.getByPlaceholderText(/Enter your password/i), 'Pass@1234');
+    await userEvent.click(screen.getByRole('button', { name: /sign in/i }));
+
+    expect(
+      await screen.findByText(/Enter a valid email address with a domain/i)
+    ).toBeInTheDocument();
+    expect(postSpy).not.toHaveBeenCalled();
+
+    // Fix email and submit
+    await userEvent.clear(emailInput);
+    await userEvent.type(emailInput, 'cust1@example.com');
+    await userEvent.click(screen.getByRole('button', { name: /sign in/i }));
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('/auth/login', {
+        identifier_type: 'email',
+        identifier: 'cust1@example.com',
+        password: 'Pass@1234',
+        portal: 'standard',
+      });
+    });
+
+    // Return to login and test WhatsApp validation + +91 payload
+    postSpy.mockClear();
+    window.history.pushState({}, '', '/login');
+    render(<App />);
+
+    const waSelects = await screen.findAllByLabelText(/LOGIN USING/i);
+    const waSelector = waSelects[waSelects.length - 1];
+    await userEvent.selectOptions(waSelector, 'whatsapp');
+    const waInputs = screen.getAllByPlaceholderText('Enter your registered WhatsApp number.');
+    const waInput = waInputs[waInputs.length - 1];
+    const pwInputs = screen.getAllByPlaceholderText(/Enter your password/i);
+    const pwInput = pwInputs[pwInputs.length - 1];
+    const submitBtns = screen.getAllByRole('button', { name: /sign in/i });
+    const submitBtn = submitBtns[submitBtns.length - 1];
+
+    // Reject 5 digits
+    await userEvent.type(waInput, '98765');
+    await userEvent.type(pwInput, 'Pass@1234');
+    await userEvent.click(submitBtn);
+    expect(
+      await screen.findByText(/WhatsApp number must be 10 digits/i)
+    ).toBeInTheDocument();
+    expect(postSpy).not.toHaveBeenCalled();
+
+    // Reject 11 digits (not +91 prefix)
+    await userEvent.clear(waInput);
+    await userEvent.type(waInput, '12345678901');
+    await userEvent.click(submitBtn);
+    expect(
+      await screen.findByText(/WhatsApp number must be 10 digits/i)
+    ).toBeInTheDocument();
+    expect(postSpy).not.toHaveBeenCalled();
+
+    // Accept +91 98765 43210
+    await userEvent.clear(waInput);
+    await userEvent.type(waInput, '+91 98765 43210');
+    await userEvent.click(submitBtn);
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('/auth/login', {
+        identifier_type: 'whatsapp',
+        identifier: '+91 98765 43210',
+        password: 'Pass@1234',
+        portal: 'standard',
+      });
+    });
+  });
+
+  it('invokes POST /auth/google when configured Google Sign-In callback returns credential', async () => {
+    vi.stubEnv('VITE_GOOGLE_CLIENT_ID', 'test-client-id.apps.googleusercontent.com');
+    let capturedCallback: ((response: { credential?: string }) => void) | undefined;
+    (window as unknown as { google?: unknown }).google = {
+      accounts: {
+        id: {
+          initialize: (opts: { callback: (response: { credential?: string }) => void }) => {
+            capturedCallback = opts.callback;
+          },
+          renderButton: (el: HTMLElement) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.textContent = 'Continue with Google Mock';
+            btn.onclick = () => capturedCallback?.({ credential: 'mock-google-id-token' });
+            el.appendChild(btn);
+          },
+        },
+      },
+    };
+
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValueOnce({
+      data: {
+        access_token: 'gtok-123',
+        user: {
+          id: 'u2',
+          full_name: 'Staff Google',
+          username: 'staff_g',
+          email: 'staff@example.com',
+          mobile_number: '9876543211',
+          role: 'staff',
+          is_active: true,
+          must_change_password: false,
+          google_linked: true,
+          google_linked_at: '2026-12-10T00:00:00Z',
+        },
+      },
+    });
+
+    try {
+      window.history.pushState({}, '', '/login');
+      render(<App />);
+
+      const gBtn = await screen.findByRole('button', { name: /Continue with Google Mock/i });
+      await userEvent.click(gBtn);
+
+      await waitFor(() => {
+        expect(postSpy).toHaveBeenCalledWith('/auth/google', {
+          credential: 'mock-google-id-token',
+          portal: 'standard',
+        });
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      delete (window as unknown as { google?: unknown }).google;
+    }
   });
 });

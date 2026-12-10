@@ -84,6 +84,7 @@ export const CustomersPage: React.FC = () => {
   const [form, setForm] = useState({
     full_name: '',
     whatsapp_number: '',
+    email: '',
     alternate_phone: '',
     address: '',
     area: '',
@@ -168,6 +169,7 @@ export const CustomersPage: React.FC = () => {
     setForm({
       full_name: '',
       whatsapp_number: '',
+      email: '',
       alternate_phone: '',
       address: '',
       area: '',
@@ -189,6 +191,7 @@ export const CustomersPage: React.FC = () => {
     setForm({
       full_name: c.full_name,
       whatsapp_number: c.whatsapp_number,
+      email: c.email || '',
       alternate_phone: c.alternate_phone || '',
       address: c.address,
       area: c.area || '',
@@ -212,6 +215,7 @@ export const CustomersPage: React.FC = () => {
         await api.patch(`/customers/${editingCustomer.id}`, {
           full_name: form.full_name,
           whatsapp_number: form.whatsapp_number,
+          email: form.email.trim() || null,
           alternate_phone: form.alternate_phone || null,
           address: form.address,
           area: form.area || null,
@@ -233,6 +237,7 @@ export const CustomersPage: React.FC = () => {
       } else {
         const resp = await api.post('/customers', {
           ...form,
+          email: form.email.trim() || null,
           alternate_phone: form.alternate_phone || null,
           area: form.area || null,
           service_end_date: form.service_end_date || null,
@@ -662,6 +667,18 @@ export const CustomersPage: React.FC = () => {
             <input
               value={form.alternate_phone}
               onChange={(e) => setForm({ ...form, alternate_phone: e.target.value })}
+              className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            />
+          </div>
+          <div className="sm:col-span-2">
+            <label className="block text-xs font-semibold text-slate-700">
+              Email Address (Optional — enables Email &amp; Google login)
+            </label>
+            <input
+              type="email"
+              value={form.email}
+              onChange={(e) => setForm({ ...form, email: e.target.value })}
+              placeholder="customer@example.com"
               className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
             />
           </div>

@@ -12,6 +12,7 @@ class MilkTypeCreateSchema(Schema):
 class CustomerCreateSchema(Schema):
     full_name = fields.String(required=True, validate=validate.Length(min=2, max=120))
     whatsapp_number = fields.String(required=True, validate=validate.Length(min=10, max=20))
+    email = fields.String(required=False, allow_none=True, validate=validate.Length(max=160))
     alternate_phone = fields.String(
         required=False, allow_none=True, validate=validate.Length(max=20)
     )
@@ -50,6 +51,7 @@ class CustomerCreateSchema(Schema):
 class CustomerUpdateSchema(Schema):
     full_name = fields.String(validate=validate.Length(min=2, max=120))
     whatsapp_number = fields.String(validate=validate.Length(min=10, max=20))
+    email = fields.String(allow_none=True, validate=validate.Length(max=160))
     alternate_phone = fields.String(allow_none=True, validate=validate.Length(max=20))
     address = fields.String(validate=validate.Length(min=3, max=500))
     area = fields.String(allow_none=True, validate=validate.Length(max=120))

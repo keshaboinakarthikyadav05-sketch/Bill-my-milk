@@ -16,7 +16,9 @@ Interactive OpenAPI/Swagger UI is served directly by the backend at `/api/v1/doc
 ## Endpoints by Module
 
 ### Authentication (`/api/v1/auth`)
-- `POST /auth/login` — Authenticate Standard Portal (`admin`, `staff`, `customer` by username or email, plus `password`). Rejects `manager` accounts when `portal="standard"` (`403`) and directs them to `/manager/login`. Rate-limited (`15/min`) and account-locked after repeated failures (`423`). Rejects archived customers (`403 ACCOUNT_ARCHIVED`).
+- `POST /auth/login` — Authenticate Standard Portal (`admin`, `staff`, `customer`) using explicit `identifier_type` (`username`, `email`, or `whatsapp` E.164/10-digit Indian phone) + `identifier` + `password` (also supports legacy `username` field). Rejects `manager` accounts when `portal="standard"` (`403`) and directs them to `/manager/login`. Rate-limited (`15/min`) and account-locked after repeated failures (`423`). Rejects archived customers (`403 ACCOUNT_ARCHIVED`) and ambiguous identifiers (`409`).
+- `POST /auth/google` — Authenticate existing authorized `admin`, `staff`, or `customer` accounts using a verified Google Identity Services ID token (`credential`). Verifies signature, issuer, audience (`GOOGLE_CLIENT_ID`), expiration, and `email_verified=true`; links `google_sub` cleanly without ever auto-creating accounts or trusting client roles. Rejects `manager` accounts (`403`). Rate-limited (`20/min`).
+- `POST /auth/google/link` — Authenticated endpoint for non-manager users with a registered email to explicitly link their Google identity.
 - `POST /auth/manager/login` — Dedicated Manager Portal authentication (`username` or `email` + `password`). Only `manager` accounts may authenticate here (`403` for `admin`/`staff`/`customer`).
 - `POST /auth/manager/recovery-request` — Rate-limited recovery request endpoint logging audit metadata and returning documented CLI recovery instructions (`flask --app wsgi:app reset-manager-password`).
 - `POST /auth/refresh` — Rotate refresh cookie in place (with short concurrency grace window for StrictMode / simultaneous requests) + issue new access token and `user` context (`X-CSRF-TOKEN` required).
