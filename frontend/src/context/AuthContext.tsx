@@ -7,6 +7,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import axios from 'axios';
 import {
   api,
   clearSessionTokens,
@@ -157,6 +158,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     []
   );
 
+  const isLegacySchemaReject = (err: unknown): boolean => {
+    if (!axios.isAxiosError(err) || err.response?.status !== 422) {
+      return false;
+    }
+    const details = (err.response?.data as { details?: Record<string, unknown> } | undefined)?.details;
+    if (!details || typeof details !== 'object') {
+      return false;
+    }
+    return ['identifier', 'identifier_type'].some((key) => {
+      const msgs = details[key];
+      return (
+        Array.isArray(msgs) &&
+        msgs.some((msg) => typeof msg === 'string' && msg.toLowerCase().includes('unknown field'))
+      );
+    });
+  };
+
   const login = useCallback(
     async (
       identifier: string,
@@ -168,7 +186,30 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const payload = identifierType
         ? { identifier_type: identifierType, identifier, password, portal }
         : { username: identifier, password, portal };
-      const resp = await api.post(endpoint, payload);
+      let resp;
+      try {
+        resp = await api.post(endpoint, payload);
+      } catch (err) {
+        // Backward compatibility if a deployed backend has not yet rolled out identifier_type/identifier
+        if (identifierType && isLegacySchemaReject(err)) {
+          try {
+            resp = await api.post(endpoint, { username: identifier, password, portal });
+          } catch (fallbackErr) {
+            if (
+              identifierType === 'whatsapp' &&
+              axios.isAxiosError(fallbackErr) &&
+              fallbackErr.response?.status === 401
+            ) {
+              throw new Error(
+                'WhatsApp Phone Number login requires updating the backend server on Render. Please sign in using Username or Email, or redeploy Render.'
+              );
+            }
+            throw fallbackErr;
+          }
+        } else {
+          throw err;
+        }
+      }
       const data = resp.data?.data;
       if (!data?.access_token || !data?.user) {
         throw new Error(

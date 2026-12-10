@@ -230,7 +230,18 @@ export function extractApiError(err: unknown, fallback = 'Request failed.'): str
       const firstKey = Object.keys(data.details)[0];
       const firstMsgs = data.details[firstKey];
       if (Array.isArray(firstMsgs) && firstMsgs.length > 0) {
-        return `${firstKey}: ${firstMsgs[0]}`;
+        const msg = firstMsgs[0];
+        if (
+          (firstKey === 'identifier' || firstKey === 'identifier_type') &&
+          typeof msg === 'string' &&
+          msg.toLowerCase().includes('unknown field')
+        ) {
+          return 'Backend server update is pending for this login option. Please redeploy your Render backend service to the latest commit.';
+        }
+        if (firstKey === 'identifier') {
+          return msg;
+        }
+        return `${firstKey}: ${msg}`;
       }
     }
     if (data?.error) return data.error;

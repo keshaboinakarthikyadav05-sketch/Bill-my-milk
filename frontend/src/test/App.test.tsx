@@ -834,4 +834,63 @@ describe('Advanced Login System & Google Auth', () => {
       delete (window as unknown as { google?: unknown }).google;
     }
   });
+
+  it('automatically retries legacy username payload if backend returns 422 identifier Unknown field', async () => {
+    const legacyErr = {
+      isAxiosError: true,
+      response: {
+        status: 422,
+        data: {
+          success: false,
+          code: 'VALIDATION_ERROR',
+          error: 'Validation failed.',
+          details: {
+            identifier: ['Unknown field.'],
+            identifier_type: ['Unknown field.'],
+          },
+        },
+      },
+    };
+    const postSpy = vi
+      .spyOn(api, 'post')
+      .mockRejectedValueOnce(legacyErr)
+      .mockResolvedValueOnce({
+        data: {
+          access_token: 'tok-fallback',
+          user: {
+            id: 'u-admin',
+            full_name: 'Karthik',
+            username: 'Karthik',
+            email: null,
+            mobile_number: null,
+            role: 'admin',
+            is_active: true,
+            must_change_password: false,
+            google_linked: false,
+            google_linked_at: null,
+          },
+        },
+      });
+
+    window.history.pushState({}, '', '/login');
+    render(<App />);
+
+    await userEvent.type(await screen.findByPlaceholderText('Enter your username.'), 'Karthik');
+    await userEvent.type(screen.getByPlaceholderText(/Enter your password/i), 'Secret@123');
+    await userEvent.click(screen.getByRole('button', { name: /sign in/i }));
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenNthCalledWith(1, '/auth/login', {
+        identifier_type: 'username',
+        identifier: 'Karthik',
+        password: 'Secret@123',
+        portal: 'standard',
+      });
+      expect(postSpy).toHaveBeenNthCalledWith(2, '/auth/login', {
+        username: 'Karthik',
+        password: 'Secret@123',
+        portal: 'standard',
+      });
+    });
+  }, 15000);
 });
