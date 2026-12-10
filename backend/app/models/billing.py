@@ -109,6 +109,18 @@ class MonthlyBill(db.Model):
             postgresql_where=sa.text("is_current = true"),
         ),
         sa.Index("ix_monthly_bills_period_status", "billing_year", "billing_month", "payment_status"),
+        sa.Index(
+            "ix_monthly_bills_customer_current_period",
+            "customer_id",
+            "is_current",
+            "billing_year",
+            "billing_month",
+        ),
+        sa.Index(
+            "ix_monthly_bills_current_created",
+            "created_at",
+            postgresql_where=sa.text("is_current = true"),
+        ),
     )
 
 
@@ -204,6 +216,13 @@ class Payment(db.Model):
 
     __table_args__ = (
         sa.CheckConstraint("amount > 0", name="positive_payment_amount"),
+        sa.Index("ix_payments_customer_voided", "customer_id", "is_voided"),
+        sa.Index(
+            "ix_payments_active_date_created",
+            "payment_date",
+            "created_at",
+            postgresql_where=sa.text("is_voided = false"),
+        ),
     )
 
 

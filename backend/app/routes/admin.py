@@ -15,11 +15,11 @@ from app.schemas import validate_payload
 from app.schemas.auth import AdminCreateAccountSchema
 from app.schemas.customer import MilkTypeCreateSchema
 from app.services.audit_service import record_audit_log
-from app.services.billing_service import serialize_bill
+from app.services.billing_service import serialize_bills_bulk
 from app.services.bootstrap_service import ensure_default_milk_types
-from app.services.payment_service import serialize_payment
-from app.services.staff_service import get_staff_daily_stats
-from app.utils.money import compute_daily_charge, quantize_money, to_decimal
+from app.services.payment_service import serialize_payments_bulk
+from app.services.staff_service import get_bulk_staff_daily_stats
+from app.utils.money import quantize_money, to_decimal
 from app.utils.passwords import hash_password, validate_password_strength
 from app.utils.responses import error_response, paginate_query, success_response
 from app.utils.timezone import business_today, utc_now
@@ -77,84 +77,111 @@ def dashboard():
     _, last_day = calendar.monthrange(today.year, today.month)
     month_end = date(today.year, today.month, last_day)
 
-    total_customers = (
-        db.session.scalar(
-            sa.select(sa.func.count(Customer.id)).where(Customer.is_deleted.is_(False))
+    cust_counts = db.session.execute(
+        sa.select(
+            sa.func.coalesce(
+                sa.func.sum(sa.case((Customer.is_deleted.is_(False), 1), else_=0)), 0
+            ),
+            sa.func.coalesce(
+                sa.func.sum(
+                    sa.case(
+                        (sa.and_(Customer.is_deleted.is_(False), Customer.is_active.is_(True)), 1),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            sa.func.coalesce(
+                sa.func.sum(sa.case((Customer.is_deleted.is_(True), 1), else_=0)), 0
+            ),
         )
-        or 0
-    )
-    active_customers = (
-        db.session.scalar(
-            sa.select(sa.func.count(Customer.id)).where(
-                Customer.is_deleted.is_(False), Customer.is_active.is_(True)
-            )
-        )
-        or 0
-    )
+    ).first()
+    total_customers = int(cust_counts[0] or 0) if cust_counts else 0
+    active_customers = int(cust_counts[1] or 0) if cust_counts else 0
     inactive_customers = total_customers - active_customers
-    deleted_customers = (
-        db.session.scalar(
-            sa.select(sa.func.count(Customer.id)).where(Customer.is_deleted.is_(True))
-        )
-        or 0
-    )
-    total_staff = (
-        db.session.scalar(
-            sa.select(sa.func.count(StaffProfile.id)).where(StaffProfile.is_active.is_(True))
-        )
-        or 0
-    )
+    deleted_customers = int(cust_counts[2] or 0) if cust_counts else 0
 
-    today_records = db.session.scalars(
-        sa.select(DailyConsumption).where(DailyConsumption.delivery_date == today)
+    scalar_counts = db.session.execute(
+        sa.select(
+            sa.select(sa.func.count(StaffProfile.id))
+            .where(StaffProfile.is_active.is_(True))
+            .scalar_subquery(),
+            sa.select(sa.func.count(CustomerCorrectionRequest.id))
+            .where(CustomerCorrectionRequest.status == "pending")
+            .scalar_subquery(),
+        )
+    ).first()
+    total_staff = int(scalar_counts[0] or 0) if scalar_counts else 0
+    pending_correction_requests = int(scalar_counts[1] or 0) if scalar_counts else 0
+
+    today_session_rows = db.session.execute(
+        sa.select(
+            DailyConsumption.session,
+            sa.func.coalesce(sa.func.sum(DailyConsumption.quantity_ml), 0),
+        )
+        .where(DailyConsumption.delivery_date == today)
+        .group_by(DailyConsumption.session)
     ).all()
-    today_morning_ml = sum(r.quantity_ml for r in today_records if r.session == "morning")
-    today_evening_ml = sum(r.quantity_ml for r in today_records if r.session == "evening")
+    today_by_session = {sess: int(qty or 0) for sess, qty in today_session_rows}
+    today_morning_ml = today_by_session.get("morning", 0)
+    today_evening_ml = today_by_session.get("evening", 0)
     today_total_ml = today_morning_ml + today_evening_ml
 
-    month_records = db.session.scalars(
-        sa.select(DailyConsumption).where(
+    month_agg = db.session.execute(
+        sa.select(
+            sa.func.coalesce(sa.func.sum(DailyConsumption.quantity_ml), 0),
+            sa.func.coalesce(
+                sa.func.sum(
+                    sa.func.round(
+                        sa.cast(DailyConsumption.quantity_ml, sa.Numeric(14, 4))
+                        * DailyConsumption.applicable_price_per_litre
+                        / sa.literal(1000),
+                        2,
+                    )
+                ),
+                0,
+            ),
+        ).where(
             DailyConsumption.delivery_date >= month_start,
             DailyConsumption.delivery_date <= month_end,
         )
-    ).all()
-    month_total_ml = sum(r.quantity_ml for r in month_records)
-    month_accrued_amount = sum(
-        (compute_daily_charge(r.quantity_ml, r.applicable_price_per_litre) for r in month_records),
-        Decimal("0.00"),
-    )
+    ).first()
+    month_total_ml = int(month_agg[0] or 0) if month_agg else 0
+    month_accrued_amount = quantize_money(month_agg[1] if month_agg else 0)
 
-    month_billed_amount = db.session.scalar(
-        sa.select(sa.func.coalesce(sa.func.sum(MonthlyBill.milk_charges), 0)).where(
-            MonthlyBill.billing_year == today.year,
-            MonthlyBill.billing_month == today.month,
-            MonthlyBill.is_current.is_(True),
-        )
-    )
-
-    # Financial totals across all customer accounts
-    total_opening = db.session.scalar(
-        sa.select(sa.func.coalesce(sa.func.sum(Customer.opening_balance), 0))
-    )
-    total_billed_all = db.session.scalar(
+    fin_row = db.session.execute(
         sa.select(
-            sa.func.coalesce(
-                sa.func.sum(MonthlyBill.milk_charges + MonthlyBill.adjustments_amount), 0
+            sa.select(sa.func.coalesce(sa.func.sum(MonthlyBill.milk_charges), 0))
+            .where(
+                MonthlyBill.billing_year == today.year,
+                MonthlyBill.billing_month == today.month,
+                MonthlyBill.is_current.is_(True),
             )
-        ).where(MonthlyBill.is_current.is_(True))
-    )
-    total_collected = db.session.scalar(
-        sa.select(sa.func.coalesce(sa.func.sum(Payment.amount), 0)).where(
-            Payment.is_voided.is_(False)
+            .scalar_subquery(),
+            sa.select(sa.func.coalesce(sa.func.sum(Customer.opening_balance), 0)).scalar_subquery(),
+            sa.select(
+                sa.func.coalesce(
+                    sa.func.sum(MonthlyBill.milk_charges + MonthlyBill.adjustments_amount), 0
+                )
+            )
+            .where(MonthlyBill.is_current.is_(True))
+            .scalar_subquery(),
+            sa.select(sa.func.coalesce(sa.func.sum(Payment.amount), 0))
+            .where(Payment.is_voided.is_(False))
+            .scalar_subquery(),
         )
-    )
+    ).first()
+    month_billed_amount = fin_row[0] if fin_row else 0
+    total_opening = fin_row[1] if fin_row else 0
+    total_billed_all = fin_row[2] if fin_row else 0
+    total_collected = fin_row[3] if fin_row else 0
     total_outstanding = quantize_money(
         to_decimal(total_opening) + to_decimal(total_billed_all) - to_decimal(total_collected)
     )
 
-    # Pending delivery entries for today (scheduled active non-deleted customers minus recorded today)
-    scheduled_customers = db.session.scalars(
-        sa.select(Customer).where(
+    # Pending delivery entries for today using lightweight column tuples (no full ORM hydration)
+    scheduled_rows = db.session.execute(
+        sa.select(Customer.id, Customer.morning_enabled, Customer.evening_enabled).where(
             Customer.is_deleted.is_(False),
             Customer.is_active.is_(True),
             Customer.service_start_date <= today,
@@ -163,16 +190,22 @@ def dashboard():
             ),
         )
     ).all()
-    recorded_keys = {(r.customer_id, r.session) for r in today_records}
+    recorded_keys = set(
+        db.session.execute(
+            sa.select(DailyConsumption.customer_id, DailyConsumption.session).where(
+                DailyConsumption.delivery_date == today
+            )
+        ).all()
+    )
     pending_morning = sum(
         1
-        for c in scheduled_customers
-        if c.morning_enabled and (c.id, "morning") not in recorded_keys
+        for cid, m_en, _ in scheduled_rows
+        if m_en and (cid, "morning") not in recorded_keys
     )
     pending_evening = sum(
         1
-        for c in scheduled_customers
-        if c.evening_enabled and (c.id, "evening") not in recorded_keys
+        for cid, _, e_en in scheduled_rows
+        if e_en and (cid, "evening") not in recorded_keys
     )
     pending_total = pending_morning + pending_evening
 
@@ -195,24 +228,21 @@ def dashboard():
         .where(StaffProfile.is_active.is_(True))
         .order_by(StaffProfile.full_name.asc())
     ).all()
-    staff_stats = [get_staff_daily_stats(s, today) for s in staff_list]
+    staff_stats = get_bulk_staff_daily_stats(staff_list, today)
 
-    pending_correction_requests = (
-        db.session.scalar(
-            sa.select(sa.func.count(CustomerCorrectionRequest.id)).where(
-                CustomerCorrectionRequest.status == "pending"
-            )
-        )
-        or 0
-    )
-
-    # Last 14 days delivery trend for charts
+    # Last 14 days delivery trend via SQL GROUP BY
     chart_start = today - timedelta(days=13)
-    trend_records = db.session.scalars(
-        sa.select(DailyConsumption).where(
+    trend_rows = db.session.execute(
+        sa.select(
+            DailyConsumption.delivery_date,
+            DailyConsumption.session,
+            sa.func.coalesce(sa.func.sum(DailyConsumption.quantity_ml), 0),
+        )
+        .where(
             DailyConsumption.delivery_date >= chart_start,
             DailyConsumption.delivery_date <= today,
         )
+        .group_by(DailyConsumption.delivery_date, DailyConsumption.session)
     ).all()
     daily_trend_map = {}
     for i in range(14):
@@ -223,11 +253,11 @@ def dashboard():
             "evening_litres": 0.0,
             "total_litres": 0.0,
         }
-    for r in trend_records:
-        key = r.delivery_date.isoformat()
+    for d_date, sess, sum_ml in trend_rows:
+        key = d_date.isoformat()
         if key in daily_trend_map:
-            litres = round(r.quantity_ml / 1000.0, 3)
-            if r.session == "morning":
+            litres = round(int(sum_ml or 0) / 1000.0, 3)
+            if sess == "morning":
                 daily_trend_map[key]["morning_litres"] = round(
                     daily_trend_map[key]["morning_litres"] + litres, 3
                 )
@@ -277,8 +307,8 @@ def dashboard():
                 "total": pending_total,
             },
             "pending_correction_requests": pending_correction_requests,
-            "recent_invoices": [serialize_bill(b) for b in recent_invoices],
-            "recent_payments": [serialize_payment(p) for p in recent_payments],
+            "recent_invoices": serialize_bills_bulk(recent_invoices),
+            "recent_payments": serialize_payments_bulk(recent_payments),
             "staff_completion_stats": staff_stats,
             "delivery_trend": list(daily_trend_map.values()),
         }

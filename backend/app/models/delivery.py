@@ -17,18 +17,16 @@ class DailyConsumption(db.Model):
         sa.Uuid(as_uuid=True),
         sa.ForeignKey("customers.id", ondelete="RESTRICT"),
         nullable=False,
-        index=True,
     )
     staff_id = db.Column(
         sa.Uuid(as_uuid=True),
         sa.ForeignKey("staff_profiles.id", ondelete="SET NULL"),
         nullable=True,
-        index=True,
     )
     recorded_by_user_id = db.Column(
         sa.Uuid(as_uuid=True), sa.ForeignKey("users.id"), nullable=False
     )
-    delivery_date = db.Column(sa.Date, nullable=False, index=True)
+    delivery_date = db.Column(sa.Date, nullable=False)
     session = db.Column(
         sa.Enum(*DELIVERY_SESSIONS, name="delivery_session"), nullable=False
     )
@@ -69,6 +67,7 @@ class DailyConsumption(db.Model):
         ),
         sa.Index("ix_daily_consumption_date_session", "delivery_date", "session"),
         sa.Index("ix_daily_consumption_customer_date", "customer_id", "delivery_date"),
+        sa.Index("ix_daily_consumption_staff_date", "staff_id", "delivery_date"),
     )
 
 

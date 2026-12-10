@@ -74,6 +74,8 @@ class BaseConfig:
     API_VERSION = "v1"
     TIMEZONE = os.environ.get("TIMEZONE", "Asia/Kolkata")
     LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
+    SLOW_REQUEST_THRESHOLD_MS = int(os.environ.get("SLOW_REQUEST_THRESHOLD_MS", "2000"))
+    ENABLE_PERF_LOGGING = _as_bool(os.environ.get("ENABLE_PERF_LOGGING"), default=True)
 
     SECRET_KEY = os.environ.get("SECRET_KEY", "")
     JWT_SECRET_KEY = os.environ.get("JWT_SECRET_KEY", "")
@@ -83,7 +85,12 @@ class BaseConfig:
         "pool_pre_ping": True,
         "pool_recycle": 300,
         "pool_size": int(os.environ.get("DB_POOL_SIZE", "5")),
-        "max_overflow": int(os.environ.get("DB_MAX_OVERFLOW", "10")),
+        "max_overflow": int(os.environ.get("DB_MAX_OVERFLOW", "5")),
+        "pool_timeout": int(os.environ.get("DB_POOL_TIMEOUT", "20")),
+        "connect_args": {
+            "connect_timeout": int(os.environ.get("DB_CONNECT_TIMEOUT", "10")),
+            "application_name": "billmymilk",
+        },
     }
 
     # JWT configuration: access token via Bearer header, refresh token via HttpOnly cookie

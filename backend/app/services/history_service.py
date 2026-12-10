@@ -5,21 +5,20 @@ import uuid
 import sqlalchemy as sa
 from extensions import db
 from app.models.billing import BillAdjustment, MonthlyBill, Payment, PaymentAllocation
-from app.models.dairy import Customer
+from app.models.dairy import Customer, MilkPriceHistory
 from app.models.delivery import CustomerCorrectionRequest, DailyConsumption
 from app.models.integration import AuditLog
 from app.services.billing_service import (
-    _allocated_sum_for_bill,
     _allocated_sum_for_opening,
-    compute_prior_unpaid_balance,
+    _allocated_sums_for_bills_bulk,
     serialize_bill,
 )
 from app.services.customer_service import (
     compute_customer_outstanding_balance,
     serialize_customer,
 )
-from app.services.delivery_service import serialize_delivery
-from app.services.payment_service import serialize_payment
+from app.services.delivery_service import serialize_deliveries_bulk
+from app.services.payment_service import serialize_payments_bulk
 from app.services.price_service import get_effective_price
 from app.utils.money import compute_daily_charge, quantize_litres, quantize_money, to_decimal
 from app.utils.timezone import business_today
@@ -50,31 +49,53 @@ def get_customer_available_months(customer: Customer) -> list[dict]:
     today = business_today()
     month_keys: set[tuple[int, int]] = {(today.year, today.month)}
 
-    delivery_dates = db.session.scalars(
-        sa.select(DailyConsumption.delivery_date).where(
-            DailyConsumption.customer_id == customer.id
+    # Summarize deliveries & bills for each month key in SQL
+    agg_rows = db.session.execute(
+        sa.select(
+            sa.extract("year", DailyConsumption.delivery_date),
+            sa.extract("month", DailyConsumption.delivery_date),
+            sa.func.coalesce(sa.func.sum(DailyConsumption.quantity_ml), 0),
+            sa.func.count(DailyConsumption.id),
+        )
+        .where(DailyConsumption.customer_id == customer.id)
+        .group_by(
+            sa.extract("year", DailyConsumption.delivery_date),
+            sa.extract("month", DailyConsumption.delivery_date),
         )
     ).all()
-    for d in delivery_dates:
-        month_keys.add((d.year, d.month))
+    ml_by_ym: dict[tuple[int, int], int] = {}
+    cnt_by_ym: dict[tuple[int, int], int] = {}
+    for y_raw, m_raw, sum_ml, cnt in agg_rows:
+        ym = (int(y_raw), int(m_raw))
+        month_keys.add(ym)
+        ml_by_ym[ym] = int(sum_ml or 0)
+        cnt_by_ym[ym] = int(cnt or 0)
 
-    bill_periods = db.session.execute(
-        sa.select(MonthlyBill.billing_year, MonthlyBill.billing_month).where(
-            MonthlyBill.customer_id == customer.id,
-            MonthlyBill.is_current.is_(True),
+    current_bills = {
+        (b.billing_year, b.billing_month): b
+        for b in db.session.scalars(
+            sa.select(MonthlyBill).where(
+                MonthlyBill.customer_id == customer.id,
+                MonthlyBill.is_current.is_(True),
+            )
+        ).all()
+    }
+    for ym_bill in current_bills:
+        month_keys.add(ym_bill)
+
+    payment_periods = db.session.execute(
+        sa.select(
+            sa.extract("year", Payment.payment_date),
+            sa.extract("month", Payment.payment_date),
         )
-    ).all()
-    for by, bm in bill_periods:
-        month_keys.add((int(by), int(bm)))
-
-    payment_dates = db.session.scalars(
-        sa.select(Payment.payment_date).where(
+        .where(
             Payment.customer_id == customer.id,
             Payment.is_voided.is_(False),
         )
+        .distinct()
     ).all()
-    for pd in payment_dates:
-        month_keys.add((pd.year, pd.month))
+    for py, pm in payment_periods:
+        month_keys.add((int(py), int(pm)))
 
     # Include calendar months from service start (capped to max 36 months) up to today/service_end
     span_end = min(today, customer.service_end_date or today)
@@ -86,27 +107,6 @@ def get_customer_available_months(customer: Customer) -> list[dict]:
             month_keys.add((y, m))
             y, m = _previous_year_month(y, m)
             steps += 1
-
-    # Summarize deliveries & bills for each month key
-    all_consumptions = db.session.scalars(
-        sa.select(DailyConsumption).where(DailyConsumption.customer_id == customer.id)
-    ).all()
-    ml_by_ym: dict[tuple[int, int], int] = {}
-    cnt_by_ym: dict[tuple[int, int], int] = {}
-    for rec in all_consumptions:
-        ym = (rec.delivery_date.year, rec.delivery_date.month)
-        ml_by_ym[ym] = ml_by_ym.get(ym, 0) + rec.quantity_ml
-        cnt_by_ym[ym] = cnt_by_ym.get(ym, 0) + 1
-
-    current_bills = {
-        (b.billing_year, b.billing_month): b
-        for b in db.session.scalars(
-            sa.select(MonthlyBill).where(
-                MonthlyBill.customer_id == customer.id,
-                MonthlyBill.is_current.is_(True),
-            )
-        ).all()
-    }
 
     result = []
     for y, m in sorted(month_keys, reverse=True):
@@ -167,11 +167,13 @@ def get_customer_monthly_balance_breakdown(
     previous_month_billed = Decimal("0.00")
     previous_month_paid = Decimal("0.00")
 
+    allocated_prior_map = _allocated_sums_for_bills_bulk([pb.id for pb in prior_bills])
+
     for pb in prior_bills:
         own_charges = quantize_money(pb.milk_charges) + quantize_money(
             pb.adjustments_amount
         )
-        paid = _allocated_sum_for_bill(pb.id)
+        paid = allocated_prior_map.get(pb.id, Decimal("0.00"))
         own_unpaid = max(Decimal("0.00"), own_charges - paid)
         if pb.billing_year == prev_year and pb.billing_month == prev_month:
             prev_month_bill = pb
@@ -182,23 +184,27 @@ def get_customer_monthly_balance_breakdown(
             earlier_bills_unpaid += own_unpaid
 
     earlier_prior_dues = quantize_money(unpaid_opening + earlier_bills_unpaid)
-    total_prior_dues = compute_prior_unpaid_balance(customer, year, month)
+    total_prior_dues = quantize_money(earlier_prior_dues + previous_month_due)
 
     # Check if previous month or earlier months have unbilled deliveries
     billed_prior_ym = {(pb.billing_year, pb.billing_month) for pb in prior_bills}
-    prior_consumptions = db.session.scalars(
-        sa.select(DailyConsumption).where(
+    prior_consumptions = db.session.execute(
+        sa.select(
+            DailyConsumption.delivery_date,
+            DailyConsumption.quantity_ml,
+            DailyConsumption.applicable_price_per_litre,
+        ).where(
             DailyConsumption.customer_id == customer.id,
             DailyConsumption.delivery_date < month_start,
         )
     ).all()
     prev_month_unbilled = Decimal("0.00")
     earlier_unbilled = Decimal("0.00")
-    for rec in prior_consumptions:
-        ym = (rec.delivery_date.year, rec.delivery_date.month)
+    for deliv_date, qty_ml, price_pl in prior_consumptions:
+        ym = (deliv_date.year, deliv_date.month)
         if ym in billed_prior_ym:
             continue
-        charge = compute_daily_charge(rec.quantity_ml, rec.applicable_price_per_litre)
+        charge = compute_daily_charge(qty_ml, price_pl)
         if ym == (prev_year, prev_month):
             prev_month_unbilled += charge
         else:
@@ -216,8 +222,11 @@ def get_customer_monthly_balance_breakdown(
         )
     )
 
-    month_consumptions = db.session.scalars(
-        sa.select(DailyConsumption).where(
+    month_consumptions = db.session.execute(
+        sa.select(
+            DailyConsumption.quantity_ml,
+            DailyConsumption.applicable_price_per_litre,
+        ).where(
             DailyConsumption.customer_id == customer.id,
             DailyConsumption.delivery_date >= month_start,
             DailyConsumption.delivery_date <= month_end,
@@ -225,10 +234,7 @@ def get_customer_monthly_balance_breakdown(
     ).all()
     live_month_charges = quantize_money(
         sum(
-            (
-                compute_daily_charge(r.quantity_ml, r.applicable_price_per_litre)
-                for r in month_consumptions
-            ),
+            (compute_daily_charge(qty_ml, price_pl) for qty_ml, price_pl in month_consumptions),
             Decimal("0.00"),
         )
     )
@@ -236,7 +242,9 @@ def get_customer_monthly_balance_breakdown(
     if selected_bill is not None:
         selected_milk_charges = quantize_money(selected_bill.milk_charges)
         selected_adjustments = quantize_money(selected_bill.adjustments_amount)
-        selected_paid = _allocated_sum_for_bill(selected_bill.id)
+        selected_paid = _allocated_sums_for_bills_bulk([selected_bill.id]).get(
+            selected_bill.id, Decimal("0.00")
+        )
         selected_own_charges = quantize_money(selected_milk_charges + selected_adjustments)
         selected_own_due = max(Decimal("0.00"), selected_own_charges - selected_paid)
     else:
@@ -247,16 +255,15 @@ def get_customer_monthly_balance_breakdown(
         selected_own_due = live_month_charges
 
     # Total valid payments received within selected month
-    payments_in_month = db.session.scalars(
-        sa.select(Payment).where(
-            Payment.customer_id == customer.id,
-            Payment.is_voided.is_(False),
-            Payment.payment_date >= month_start,
-            Payment.payment_date <= month_end,
-        )
-    ).all()
     payments_in_month_total = quantize_money(
-        sum((to_decimal(p.amount) for p in payments_in_month), Decimal("0.00"))
+        db.session.scalar(
+            sa.select(sa.func.coalesce(sa.func.sum(Payment.amount), 0)).where(
+                Payment.customer_id == customer.id,
+                Payment.is_voided.is_(False),
+                Payment.payment_date >= month_start,
+                Payment.payment_date <= month_end,
+            )
+        )
     )
 
     # Unallocated customer advance credit
@@ -369,6 +376,25 @@ def get_customer_monthly_history(
     by_day_session: dict[tuple[date, str], DailyConsumption] = {
         (rec.delivery_date, rec.session): rec for rec in records
     }
+    serialized_by_id = {
+        item["id"]: item for item in serialize_deliveries_bulk(records)
+    }
+    price_history_rows = db.session.scalars(
+        sa.select(MilkPriceHistory)
+        .where(
+            MilkPriceHistory.customer_id == customer.id,
+            MilkPriceHistory.effective_from <= month_end,
+        )
+        .order_by(MilkPriceHistory.effective_from.desc())
+    ).all()
+
+    def _price_on(target_d: date) -> Decimal | None:
+        for pr in price_history_rows:
+            if pr.effective_from <= target_d and (
+                pr.effective_to is None or pr.effective_to >= target_d
+            ):
+                return quantize_money(pr.price_per_litre)
+        return None
 
     morning_total_ml = 0
     evening_total_ml = 0
@@ -454,7 +480,7 @@ def get_customer_monthly_history(
             else (
                 e_rec.applicable_price_per_litre
                 if e_rec
-                else get_effective_price(customer.id, d)
+                else _price_on(d)
             )
         )
 
@@ -467,8 +493,8 @@ def get_customer_monthly_history(
                 "is_future": is_future,
                 "morning_state": m_state,
                 "evening_state": e_state,
-                "morning": serialize_delivery(m_rec) if m_rec else None,
-                "evening": serialize_delivery(e_rec) if e_rec else None,
+                "morning": serialized_by_id.get(str(m_rec.id)) if m_rec else None,
+                "evening": serialized_by_id.get(str(e_rec.id)) if e_rec else None,
                 "day_total_ml": day_ml,
                 "day_total_litres": f"{quantize_litres(day_ml):.3f}",
                 "effective_price_per_litre": (

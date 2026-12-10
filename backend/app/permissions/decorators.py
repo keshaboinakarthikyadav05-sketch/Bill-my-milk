@@ -4,6 +4,7 @@ import uuid
 import sqlalchemy as sa
 from flask import g
 from flask_jwt_extended import get_jwt, get_jwt_identity, verify_jwt_in_request
+from sqlalchemy.orm import joinedload
 from extensions import db
 from app.models.dairy import StaffAssignment, StaffProfile
 from app.models.user import User, UserSession
@@ -21,7 +22,19 @@ def _load_authenticated_user(allow_password_change_pending: bool = False):
     except ValueError:
         return None, error_response("Invalid authentication token.", 401, "INVALID_TOKEN")
 
-    user = db.session.get(User, user_uuid)
+    cached_user = getattr(g, "_jwt_user", None)
+    if cached_user is not None and cached_user.id == user_uuid:
+        user = cached_user
+    else:
+        user = db.session.scalar(
+            sa.select(User)
+            .options(
+                joinedload(User.customer_profile),
+                joinedload(User.staff_profile),
+                joinedload(User.creator),
+            )
+            .where(User.id == user_uuid)
+        )
     if user is None:
         return None, error_response(
             "User account is inactive or no longer exists.", 401, "ACCOUNT_INACTIVE"
@@ -41,7 +54,11 @@ def _load_authenticated_user(allow_password_change_pending: bool = False):
             session_uuid = uuid.UUID(str(session_id))
         except ValueError:
             return None, error_response("Invalid session token.", 401, "INVALID_TOKEN")
-        session = db.session.get(UserSession, session_uuid)
+        cached_session = getattr(g, "_jwt_session", None)
+        if cached_session is not None and cached_session.id == session_uuid:
+            session = cached_session
+        else:
+            session = db.session.get(UserSession, session_uuid)
         if session is None or session.revoked_at is not None:
             return None, error_response(
                 "Session has been revoked. Please log in again.", 401, "SESSION_REVOKED"
@@ -107,6 +124,8 @@ def role_required(*roles: str, allow_password_change_pending: bool = False):
 def get_current_staff_profile(user: User) -> StaffProfile | None:
     if user.role != "staff":
         return None
+    if user.staff_profile is not None:
+        return user.staff_profile
     return db.session.scalar(
         sa.select(StaffProfile).where(StaffProfile.user_id == user.id)
     )

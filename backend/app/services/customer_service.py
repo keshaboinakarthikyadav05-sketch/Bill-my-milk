@@ -26,7 +26,12 @@ from app.utils.validators import is_valid_phone, normalize_phone
 
 
 def _next_customer_code() -> str:
-    existing_codes = db.session.scalars(sa.select(Customer.customer_code)).all()
+    existing_codes = db.session.scalars(
+        sa.select(Customer.customer_code)
+        .where(Customer.customer_code.like("CUST-%"))
+        .order_by(sa.func.length(Customer.customer_code).desc(), Customer.customer_code.desc())
+        .limit(25)
+    ).all()
     max_num = 0
     for code in existing_codes:
         if code and code.startswith("CUST-"):
@@ -36,28 +41,80 @@ def _next_customer_code() -> str:
     return f"CUST-{max_num + 1:04d}"
 
 
+def compute_customer_outstanding_balances_bulk(
+    customers: list[Customer],
+) -> dict[uuid.UUID, Decimal]:
+    if not customers:
+        return {}
+    cids = [c.id for c in customers]
+    billed_rows = db.session.execute(
+        sa.select(
+            MonthlyBill.customer_id,
+            sa.func.coalesce(
+                sa.func.sum(MonthlyBill.milk_charges + MonthlyBill.adjustments_amount),
+                0,
+            ),
+        )
+        .where(
+            MonthlyBill.customer_id.in_(cids),
+            MonthlyBill.is_current.is_(True),
+        )
+        .group_by(MonthlyBill.customer_id)
+    ).all()
+    billed_map = {cid: to_decimal(val) for cid, val in billed_rows}
+
+    paid_rows = db.session.execute(
+        sa.select(
+            Payment.customer_id,
+            sa.func.coalesce(sa.func.sum(Payment.amount), 0),
+        )
+        .where(
+            Payment.customer_id.in_(cids),
+            Payment.is_voided.is_(False),
+        )
+        .group_by(Payment.customer_id)
+    ).all()
+    paid_map = {cid: to_decimal(val) for cid, val in paid_rows}
+
+    return {
+        c.id: quantize_money(
+            to_decimal(c.opening_balance)
+            + billed_map.get(c.id, Decimal("0.00"))
+            - paid_map.get(c.id, Decimal("0.00"))
+        )
+        for c in customers
+    }
+
+
 def compute_customer_outstanding_balance(customer: Customer) -> Decimal:
     """
     Ledger invariant:
     outstanding = opening_balance + sum(current bills' (milk_charges + adjustments_amount)) - sum(valid payments)
     """
-    billed_total = db.session.scalar(
+    billed_subq = (
         sa.select(
             sa.func.coalesce(
                 sa.func.sum(MonthlyBill.milk_charges + MonthlyBill.adjustments_amount),
                 0,
             )
-        ).where(
+        )
+        .where(
             MonthlyBill.customer_id == customer.id,
             MonthlyBill.is_current.is_(True),
         )
+        .scalar_subquery()
     )
-    paid_total = db.session.scalar(
-        sa.select(sa.func.coalesce(sa.func.sum(Payment.amount), 0)).where(
+    paid_subq = (
+        sa.select(sa.func.coalesce(sa.func.sum(Payment.amount), 0))
+        .where(
             Payment.customer_id == customer.id,
             Payment.is_voided.is_(False),
         )
+        .scalar_subquery()
     )
+    row = db.session.execute(sa.select(billed_subq, paid_subq)).first()
+    billed_total = row[0] if row else 0
+    paid_total = row[1] if row else 0
     return quantize_money(
         to_decimal(customer.opening_balance)
         + to_decimal(billed_total)
@@ -74,67 +131,133 @@ def get_active_staff_assignment(customer_id: uuid.UUID) -> StaffAssignment | Non
     )
 
 
+def serialize_customers_bulk(
+    customers: list[Customer],
+    *,
+    include_balance: bool = True,
+    target_date: date | None = None,
+) -> list[dict]:
+    if not customers:
+        return []
+
+    ref_date = target_date or business_today()
+    cids = [c.id for c in customers]
+    user_ids = [c.user_id for c in customers]
+    milk_type_ids = list({c.milk_type_id for c in customers})
+
+    users_map = {
+        u.id: u
+        for u in db.session.scalars(sa.select(User).where(User.id.in_(user_ids))).all()
+    }
+    milk_types_map = {
+        mt.id: mt.to_dict()
+        for mt in db.session.scalars(
+            sa.select(MilkType).where(MilkType.id.in_(milk_type_ids))
+        ).all()
+    }
+
+    assignment_rows = db.session.execute(
+        sa.select(StaffAssignment.customer_id, StaffProfile)
+        .join(StaffProfile, StaffProfile.id == StaffAssignment.staff_id)
+        .where(
+            StaffAssignment.customer_id.in_(cids),
+            StaffAssignment.is_active.is_(True),
+        )
+    ).all()
+    staff_map = {
+        cid: {
+            "id": str(sp.id),
+            "full_name": sp.full_name,
+            "phone": sp.phone,
+            "assigned_area": sp.assigned_area,
+        }
+        for cid, sp in assignment_rows
+    }
+
+    price_rows = db.session.scalars(
+        sa.select(MilkPriceHistory)
+        .where(MilkPriceHistory.customer_id.in_(cids))
+        .order_by(MilkPriceHistory.customer_id, MilkPriceHistory.effective_from.desc())
+    ).all()
+    effective_price_map: dict[uuid.UUID, Decimal] = {}
+    current_price_map: dict[uuid.UUID, Decimal] = {}
+    fallback_price_map: dict[uuid.UUID, Decimal] = {}
+    for pr in price_rows:
+        cid = pr.customer_id
+        if cid not in fallback_price_map:
+            fallback_price_map[cid] = quantize_money(pr.price_per_litre)
+        if pr.effective_to is None and cid not in current_price_map:
+            current_price_map[cid] = quantize_money(pr.price_per_litre)
+        if (
+            cid not in effective_price_map
+            and pr.effective_from <= ref_date
+            and (pr.effective_to is None or pr.effective_to >= ref_date)
+        ):
+            effective_price_map[cid] = quantize_money(pr.price_per_litre)
+
+    balances_map = (
+        compute_customer_outstanding_balances_bulk(customers)
+        if include_balance
+        else {}
+    )
+
+    serialized: list[dict] = []
+    for customer in customers:
+        cid = customer.id
+        user_obj = users_map.get(customer.user_id)
+        effective_price = (
+            effective_price_map.get(cid)
+            or current_price_map.get(cid)
+            or fallback_price_map.get(cid)
+            or Decimal("0.00")
+        )
+        data = {
+            "id": str(cid),
+            "user_id": str(customer.user_id),
+            "customer_code": customer.customer_code,
+            "username": user_obj.username if user_obj else customer.whatsapp_number,
+            "full_name": customer.full_name,
+            "whatsapp_number": customer.whatsapp_number,
+            "alternate_phone": customer.alternate_phone,
+            "address": customer.address,
+            "area": customer.area,
+            "milk_type_id": str(customer.milk_type_id),
+            "milk_type": milk_types_map.get(customer.milk_type_id),
+            "current_price_per_litre": f"{effective_price:.2f}",
+            "service_start_date": customer.service_start_date.isoformat(),
+            "service_end_date": (
+                customer.service_end_date.isoformat() if customer.service_end_date else None
+            ),
+            "morning_enabled": customer.morning_enabled,
+            "evening_enabled": customer.evening_enabled,
+            "is_active": customer.is_active,
+            "is_deleted": bool(customer.is_deleted),
+            "deleted_at": customer.deleted_at.isoformat() if customer.deleted_at else None,
+            "deletion_reason": customer.deletion_reason,
+            "whatsapp_opt_in": customer.whatsapp_opt_in,
+            "opening_balance": f"{customer.opening_balance:.2f}",
+            "notes": customer.notes,
+            "assigned_staff": staff_map.get(cid),
+            "must_change_password": (
+                user_obj.must_change_password if user_obj else False
+            ),
+            "created_at": customer.created_at.isoformat() if customer.created_at else None,
+        }
+        if include_balance:
+            data["outstanding_balance"] = f"{balances_map.get(cid, Decimal('0.00')):.2f}"
+        serialized.append(data)
+    return serialized
+
+
 def serialize_customer(
     customer: Customer,
     *,
     include_balance: bool = True,
     target_date: date | None = None,
 ) -> dict:
-    ref_date = target_date or business_today()
-    effective_price = get_effective_price(customer.id, ref_date)
-    if effective_price is None:
-        current_price_rec = get_current_price_record(customer.id)
-        effective_price = (
-            quantize_money(current_price_rec.price_per_litre)
-            if current_price_rec
-            else Decimal("0.00")
-        )
-
-    assignment = get_active_staff_assignment(customer.id)
-    staff_data = None
-    if assignment and assignment.staff:
-        staff_data = {
-            "id": str(assignment.staff.id),
-            "full_name": assignment.staff.full_name,
-            "phone": assignment.staff.phone,
-            "assigned_area": assignment.staff.assigned_area,
-        }
-
-    data = {
-        "id": str(customer.id),
-        "user_id": str(customer.user_id),
-        "customer_code": customer.customer_code,
-        "username": customer.user.username if customer.user else customer.whatsapp_number,
-        "full_name": customer.full_name,
-        "whatsapp_number": customer.whatsapp_number,
-        "alternate_phone": customer.alternate_phone,
-        "address": customer.address,
-        "area": customer.area,
-        "milk_type_id": str(customer.milk_type_id),
-        "milk_type": customer.milk_type.to_dict() if customer.milk_type else None,
-        "current_price_per_litre": f"{effective_price:.2f}",
-        "service_start_date": customer.service_start_date.isoformat(),
-        "service_end_date": (
-            customer.service_end_date.isoformat() if customer.service_end_date else None
-        ),
-        "morning_enabled": customer.morning_enabled,
-        "evening_enabled": customer.evening_enabled,
-        "is_active": customer.is_active,
-        "is_deleted": bool(customer.is_deleted),
-        "deleted_at": customer.deleted_at.isoformat() if customer.deleted_at else None,
-        "deletion_reason": customer.deletion_reason,
-        "whatsapp_opt_in": customer.whatsapp_opt_in,
-        "opening_balance": f"{customer.opening_balance:.2f}",
-        "notes": customer.notes,
-        "assigned_staff": staff_data,
-        "must_change_password": (
-            customer.user.must_change_password if customer.user else False
-        ),
-        "created_at": customer.created_at.isoformat() if customer.created_at else None,
-    }
-    if include_balance:
-        data["outstanding_balance"] = f"{compute_customer_outstanding_balance(customer):.2f}"
-    return data
+    return serialize_customers_bulk(
+        [customer], include_balance=include_balance, target_date=target_date
+    )[0]
 
 
 def create_customer(payload: dict, actor_user_id: uuid.UUID) -> tuple[Customer, str]:

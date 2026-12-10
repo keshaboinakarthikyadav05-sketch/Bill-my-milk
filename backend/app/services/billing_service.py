@@ -7,6 +7,7 @@ from extensions import db
 from app.models.billing import (
     BillAdjustment,
     BillItem,
+    InvoiceFileRecord,
     MonthlyBill,
     Payment,
     PaymentAllocation,
@@ -30,16 +31,26 @@ def _month_bounds(year: int, month: int) -> tuple[date, date]:
     return date(year, month, 1), date(year, month, last_day)
 
 
-def _allocated_sum_for_bill(bill_id: uuid.UUID) -> Decimal:
-    val = db.session.scalar(
-        sa.select(sa.func.coalesce(sa.func.sum(PaymentAllocation.allocated_amount), 0))
+def _allocated_sums_for_bills_bulk(bill_ids: list[uuid.UUID]) -> dict[uuid.UUID, Decimal]:
+    if not bill_ids:
+        return {}
+    rows = db.session.execute(
+        sa.select(
+            PaymentAllocation.bill_id,
+            sa.func.coalesce(sa.func.sum(PaymentAllocation.allocated_amount), 0),
+        )
         .join(Payment, Payment.id == PaymentAllocation.payment_id)
         .where(
-            PaymentAllocation.bill_id == bill_id,
+            PaymentAllocation.bill_id.in_(bill_ids),
             Payment.is_voided.is_(False),
         )
-    )
-    return quantize_money(val)
+        .group_by(PaymentAllocation.bill_id)
+    ).all()
+    return {bid: quantize_money(val) for bid, val in rows if bid is not None}
+
+
+def _allocated_sum_for_bill(bill_id: uuid.UUID) -> Decimal:
+    return _allocated_sums_for_bills_bulk([bill_id]).get(bill_id, Decimal("0.00"))
 
 
 def _allocated_sum_for_opening(customer_id: uuid.UUID) -> Decimal:
@@ -81,12 +92,13 @@ def compute_prior_unpaid_balance(
         )
     ).all()
 
+    allocated_map = _allocated_sums_for_bills_bulk([pb.id for pb in prior_bills])
     total_prior_unpaid = unpaid_opening
     for pb in prior_bills:
         own_charges = quantize_money(pb.milk_charges) + quantize_money(
             pb.adjustments_amount
         )
-        paid = _allocated_sum_for_bill(pb.id)
+        paid = allocated_map.get(pb.id, Decimal("0.00"))
         total_prior_unpaid += max(Decimal("0.00"), own_charges - paid)
 
     return quantize_money(total_prior_unpaid)
@@ -115,12 +127,13 @@ def refresh_customer_bill_balances(customer_id: uuid.UUID) -> None:
     running_prior_unpaid = max(
         Decimal("0.00"), quantize_money(customer.opening_balance) - opening_paid
     )
+    allocated_map = _allocated_sums_for_bills_bulk([bill.id for bill in bills])
 
     for bill in bills:
         own_charges = quantize_money(bill.milk_charges) + quantize_money(
             bill.adjustments_amount
         )
-        own_paid = _allocated_sum_for_bill(bill.id)
+        own_paid = allocated_map.get(bill.id, Decimal("0.00"))
         own_unpaid = max(Decimal("0.00"), own_charges - own_paid)
 
         bill.amount_paid = own_paid
@@ -353,9 +366,10 @@ def _next_invoice_number(prefix: str, year: int, month: int, version: int = 1, b
 
     pattern = f"{prefix}-{year}{month:02d}-%"
     existing = db.session.scalars(
-        sa.select(MonthlyBill.invoice_number).where(
-            MonthlyBill.invoice_number.like(pattern)
-        )
+        sa.select(MonthlyBill.invoice_number)
+        .where(MonthlyBill.invoice_number.like(pattern))
+        .order_by(sa.func.length(MonthlyBill.invoice_number).desc(), MonthlyBill.invoice_number.desc())
+        .limit(25)
     ).all()
     max_seq = 0
     for inv in existing:
@@ -733,70 +747,101 @@ def revise_finalized_bill(
     return revised
 
 
+def serialize_bills_bulk(
+    bills: list[MonthlyBill], *, include_items: bool = False
+) -> list[dict]:
+    if not bills:
+        return []
+
+    bill_ids = [b.id for b in bills]
+    pdf_bill_ids = set(
+        db.session.scalars(
+            sa.select(InvoiceFileRecord.bill_id).where(InvoiceFileRecord.bill_id.in_(bill_ids))
+        ).all()
+    )
+    missing_cust_ids = list(
+        {
+            b.customer_id
+            for b in bills
+            if not b.customer_snapshot
+            or not (b.customer_snapshot or {}).get("full_name")
+        }
+    )
+    cust_map: dict[uuid.UUID, tuple[str, str, str]] = {}
+    if missing_cust_ids:
+        cust_rows = db.session.execute(
+            sa.select(
+                Customer.id,
+                Customer.full_name,
+                Customer.customer_code,
+                Customer.whatsapp_number,
+            ).where(Customer.id.in_(missing_cust_ids))
+        ).all()
+        cust_map = {cid: (fname, code, wa) for cid, fname, code, wa in cust_rows}
+
+    serialized: list[dict] = []
+    for bill in bills:
+        snap = bill.customer_snapshot or {}
+        fallback = cust_map.get(bill.customer_id)
+        data = {
+            "id": str(bill.id),
+            "invoice_number": bill.invoice_number,
+            "customer_id": str(bill.customer_id),
+            "customer_name": snap.get("full_name") or (fallback[0] if fallback else None),
+            "customer_code": snap.get("customer_code") or (fallback[1] if fallback else None),
+            "whatsapp_number": snap.get("whatsapp_number") or (fallback[2] if fallback else None),
+            "billing_year": bill.billing_year,
+            "billing_month": bill.billing_month,
+            "version": bill.version,
+            "is_current": bill.is_current,
+            "parent_bill_id": str(bill.parent_bill_id) if bill.parent_bill_id else None,
+            "status": bill.status,
+            "total_milk_ml": bill.total_milk_ml,
+            "total_litres": f"{bill.total_litres:.3f}",
+            "milk_charges": f"{bill.milk_charges:.2f}",
+            "previous_balance": f"{bill.previous_balance:.2f}",
+            "adjustments_amount": f"{bill.adjustments_amount:.2f}",
+            "payments_credited": f"{bill.payments_credited:.2f}",
+            "total_payable": f"{bill.total_payable:.2f}",
+            "amount_paid": f"{bill.amount_paid:.2f}",
+            "balance_due": f"{bill.balance_due:.2f}",
+            "payment_status": bill.payment_status,
+            "due_date": bill.due_date.isoformat() if bill.due_date else None,
+            "finalized_at": bill.finalized_at.isoformat() if bill.finalized_at else None,
+            "has_pdf": bill.id in pdf_bill_ids,
+            "notes": bill.notes,
+            "created_at": bill.created_at.isoformat() if bill.created_at else None,
+        }
+        if include_items:
+            data["customer_snapshot"] = bill.customer_snapshot
+            data["business_snapshot"] = bill.business_snapshot
+            data["frozen_snapshot"] = bill.frozen_snapshot
+            data["items"] = [
+                {
+                    "id": str(item.id),
+                    "delivery_date": item.delivery_date.isoformat(),
+                    "morning_ml": item.morning_ml,
+                    "evening_ml": item.evening_ml,
+                    "total_ml": item.total_ml,
+                    "morning_status": item.morning_status,
+                    "evening_status": item.evening_status,
+                    "applicable_price_per_litre": f"{item.applicable_price_per_litre:.2f}",
+                    "daily_charge": f"{item.daily_charge:.2f}",
+                }
+                for item in bill.items
+            ]
+            data["adjustments"] = [
+                {
+                    "id": str(adj.id),
+                    "amount": f"{adj.amount:.2f}",
+                    "reason": adj.reason,
+                    "created_at": adj.created_at.isoformat() if adj.created_at else None,
+                }
+                for adj in bill.adjustments
+            ]
+        serialized.append(data)
+    return serialized
+
+
 def serialize_bill(bill: MonthlyBill, *, include_items: bool = False) -> dict:
-    data = {
-        "id": str(bill.id),
-        "invoice_number": bill.invoice_number,
-        "customer_id": str(bill.customer_id),
-        "customer_name": (
-            (bill.customer_snapshot or {}).get("full_name")
-            or (bill.customer.full_name if bill.customer else None)
-        ),
-        "customer_code": (
-            (bill.customer_snapshot or {}).get("customer_code")
-            or (bill.customer.customer_code if bill.customer else None)
-        ),
-        "whatsapp_number": (
-            (bill.customer_snapshot or {}).get("whatsapp_number")
-            or (bill.customer.whatsapp_number if bill.customer else None)
-        ),
-        "billing_year": bill.billing_year,
-        "billing_month": bill.billing_month,
-        "version": bill.version,
-        "is_current": bill.is_current,
-        "parent_bill_id": str(bill.parent_bill_id) if bill.parent_bill_id else None,
-        "status": bill.status,
-        "total_milk_ml": bill.total_milk_ml,
-        "total_litres": f"{bill.total_litres:.3f}",
-        "milk_charges": f"{bill.milk_charges:.2f}",
-        "previous_balance": f"{bill.previous_balance:.2f}",
-        "adjustments_amount": f"{bill.adjustments_amount:.2f}",
-        "payments_credited": f"{bill.payments_credited:.2f}",
-        "total_payable": f"{bill.total_payable:.2f}",
-        "amount_paid": f"{bill.amount_paid:.2f}",
-        "balance_due": f"{bill.balance_due:.2f}",
-        "payment_status": bill.payment_status,
-        "due_date": bill.due_date.isoformat() if bill.due_date else None,
-        "finalized_at": bill.finalized_at.isoformat() if bill.finalized_at else None,
-        "has_pdf": bill.invoice_file is not None,
-        "notes": bill.notes,
-        "created_at": bill.created_at.isoformat() if bill.created_at else None,
-    }
-    if include_items:
-        data["customer_snapshot"] = bill.customer_snapshot
-        data["business_snapshot"] = bill.business_snapshot
-        data["frozen_snapshot"] = bill.frozen_snapshot
-        data["items"] = [
-            {
-                "id": str(item.id),
-                "delivery_date": item.delivery_date.isoformat(),
-                "morning_ml": item.morning_ml,
-                "evening_ml": item.evening_ml,
-                "total_ml": item.total_ml,
-                "morning_status": item.morning_status,
-                "evening_status": item.evening_status,
-                "applicable_price_per_litre": f"{item.applicable_price_per_litre:.2f}",
-                "daily_charge": f"{item.daily_charge:.2f}",
-            }
-            for item in bill.items
-        ]
-        data["adjustments"] = [
-            {
-                "id": str(adj.id),
-                "amount": f"{adj.amount:.2f}",
-                "reason": adj.reason,
-                "created_at": adj.created_at.isoformat() if adj.created_at else None,
-            }
-            for adj in bill.adjustments
-        ]
-    return data
+    return serialize_bills_bulk([bill], include_items=include_items)[0]

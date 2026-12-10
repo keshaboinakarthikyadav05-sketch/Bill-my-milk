@@ -237,13 +237,24 @@ def reset_staff_password(
     return temp_pw
 
 
-def get_staff_daily_stats(staff: StaffProfile, target_date: date) -> dict:
-    """Compute scheduled vs completed delivery counts and litres for a staff member on a date."""
-    assigned_customers = db.session.scalars(
-        sa.select(Customer)
-        .join(StaffAssignment, StaffAssignment.customer_id == Customer.id)
+def get_bulk_staff_daily_stats(
+    staff_list: list[StaffProfile], target_date: date
+) -> list[dict]:
+    """Compute scheduled vs completed delivery counts and litres for many staff in 2 SQL queries."""
+    if not staff_list:
+        return []
+
+    staff_ids = [s.id for s in staff_list]
+    assigned_rows = db.session.execute(
+        sa.select(
+            StaffAssignment.staff_id,
+            Customer.id,
+            Customer.morning_enabled,
+            Customer.evening_enabled,
+        )
+        .join(Customer, Customer.id == StaffAssignment.customer_id)
         .where(
-            StaffAssignment.staff_id == staff.id,
+            StaffAssignment.staff_id.in_(staff_ids),
             StaffAssignment.is_active.is_(True),
             Customer.is_deleted.is_(False),
             Customer.is_active.is_(True),
@@ -255,65 +266,94 @@ def get_staff_daily_stats(staff: StaffProfile, target_date: date) -> dict:
         )
     ).all()
 
-    customer_ids = [c.id for c in assigned_customers]
-    morning_expected = sum(1 for c in assigned_customers if c.morning_enabled)
-    evening_expected = sum(1 for c in assigned_customers if c.evening_enabled)
-    total_expected = morning_expected + evening_expected
-
-    if not customer_ids:
-        return {
-            "staff_id": str(staff.id),
-            "full_name": staff.full_name,
-            "assigned_area": staff.assigned_area,
-            "date": target_date.isoformat(),
-            "assigned_customers": 0,
-            "morning_expected": 0,
-            "morning_completed": 0,
-            "evening_expected": 0,
-            "evening_completed": 0,
-            "pending_entries": 0,
-            "total_ml": 0,
-            "total_litres": "0.000",
-            "completion_percentage": 100.0,
-        }
-
-    records = db.session.scalars(
-        sa.select(DailyConsumption).where(
-            DailyConsumption.customer_id.in_(customer_ids),
-            DailyConsumption.delivery_date == target_date,
-        )
-    ).all()
-
-    morning_done_ids = {r.customer_id for r in records if r.session == "morning"}
-    evening_done_ids = {r.customer_id for r in records if r.session == "evening"}
-
-    morning_completed = sum(
-        1 for c in assigned_customers if c.morning_enabled and c.id in morning_done_ids
-    )
-    evening_completed = sum(
-        1 for c in assigned_customers if c.evening_enabled and c.id in evening_done_ids
-    )
-    completed_total = morning_completed + evening_completed
-    pending_entries = max(0, total_expected - completed_total)
-    total_ml = sum(r.quantity_ml for r in records)
-    completion_pct = (
-        round((completed_total / total_expected) * 100.0, 1)
-        if total_expected > 0
-        else 100.0
-    )
-
-    return {
-        "staff_id": str(staff.id),
-        "full_name": staff.full_name,
-        "assigned_area": staff.assigned_area,
-        "date": target_date.isoformat(),
-        "assigned_customers": len(assigned_customers),
-        "morning_expected": morning_expected,
-        "morning_completed": morning_completed,
-        "evening_expected": evening_expected,
-        "evening_completed": evening_completed,
-        "pending_entries": pending_entries,
-        "total_ml": total_ml,
-        "total_litres": f"{total_ml / 1000:.3f}",
-        "completion_percentage": completion_pct,
+    customers_by_staff: dict[uuid.UUID, list[tuple[uuid.UUID, bool, bool]]] = {
+        sid: [] for sid in staff_ids
     }
+    all_customer_ids: list[uuid.UUID] = []
+    for sid, cid, morning_en, evening_en in assigned_rows:
+        customers_by_staff[sid].append((cid, morning_en, evening_en))
+        all_customer_ids.append(cid)
+
+    done_sessions: set[tuple[uuid.UUID, str]] = set()
+    ml_by_customer: dict[uuid.UUID, int] = {}
+    if all_customer_ids:
+        deliv_rows = db.session.execute(
+            sa.select(
+                DailyConsumption.customer_id,
+                DailyConsumption.session,
+                sa.func.coalesce(sa.func.sum(DailyConsumption.quantity_ml), 0),
+            )
+            .where(
+                DailyConsumption.customer_id.in_(list(set(all_customer_ids))),
+                DailyConsumption.delivery_date == target_date,
+            )
+            .group_by(DailyConsumption.customer_id, DailyConsumption.session)
+        ).all()
+        for cid, sess, qty in deliv_rows:
+            done_sessions.add((cid, sess))
+            ml_by_customer[cid] = ml_by_customer.get(cid, 0) + int(qty or 0)
+
+    results: list[dict] = []
+    date_iso = target_date.isoformat()
+    for staff in staff_list:
+        assigned = customers_by_staff.get(staff.id, [])
+        if not assigned:
+            results.append(
+                {
+                    "staff_id": str(staff.id),
+                    "full_name": staff.full_name,
+                    "assigned_area": staff.assigned_area,
+                    "date": date_iso,
+                    "assigned_customers": 0,
+                    "morning_expected": 0,
+                    "morning_completed": 0,
+                    "evening_expected": 0,
+                    "evening_completed": 0,
+                    "pending_entries": 0,
+                    "total_ml": 0,
+                    "total_litres": "0.000",
+                    "completion_percentage": 100.0,
+                }
+            )
+            continue
+
+        morning_expected = sum(1 for _, m_en, _ in assigned if m_en)
+        evening_expected = sum(1 for _, _, e_en in assigned if e_en)
+        total_expected = morning_expected + evening_expected
+        morning_completed = sum(
+            1 for cid, m_en, _ in assigned if m_en and (cid, "morning") in done_sessions
+        )
+        evening_completed = sum(
+            1 for cid, _, e_en in assigned if e_en and (cid, "evening") in done_sessions
+        )
+        completed_total = morning_completed + evening_completed
+        pending_entries = max(0, total_expected - completed_total)
+        total_ml = sum(ml_by_customer.get(cid, 0) for cid, _, _ in assigned)
+        completion_pct = (
+            round((completed_total / total_expected) * 100.0, 1)
+            if total_expected > 0
+            else 100.0
+        )
+        results.append(
+            {
+                "staff_id": str(staff.id),
+                "full_name": staff.full_name,
+                "assigned_area": staff.assigned_area,
+                "date": date_iso,
+                "assigned_customers": len(assigned),
+                "morning_expected": morning_expected,
+                "morning_completed": morning_completed,
+                "evening_expected": evening_expected,
+                "evening_completed": evening_completed,
+                "pending_entries": pending_entries,
+                "total_ml": total_ml,
+                "total_litres": f"{total_ml / 1000:.3f}",
+                "completion_percentage": completion_pct,
+            }
+        )
+    return results
+
+
+def get_staff_daily_stats(staff: StaffProfile, target_date: date) -> dict:
+    """Compute scheduled vs completed delivery counts and litres for a staff member on a date."""
+    return get_bulk_staff_daily_stats([staff], target_date)[0]

@@ -12,6 +12,7 @@ from app.schemas.billing import PaymentCreateSchema, PaymentVoidSchema
 from app.services.payment_service import (
     record_payment,
     serialize_payment,
+    serialize_payments_bulk,
     void_payment,
 )
 from app.utils.responses import error_response, paginate_query, success_response
@@ -57,7 +58,7 @@ def list_payments():
 
     query = query.order_by(Payment.payment_date.desc(), Payment.created_at.desc())
     items, meta = paginate_query(query, page=page, per_page=per_page)
-    return success_response(data=[serialize_payment(p) for p in items], meta=meta)
+    return success_response(data=serialize_payments_bulk(items), meta=meta)
 
 
 @payments_bp.post("")

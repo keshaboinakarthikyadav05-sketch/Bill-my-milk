@@ -3,6 +3,7 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -154,27 +155,30 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     []
   );
 
-  const login = async (
-    username: string,
-    password: string,
-    portal: 'standard' | 'manager' = 'standard'
-  ): Promise<User> => {
-    const endpoint = portal === 'manager' ? '/auth/manager/login' : '/auth/login';
-    const resp = await api.post(endpoint, { username, password, portal });
-    const data = resp.data?.data;
-    if (!data?.access_token || !data?.user) {
-      throw new Error(
-        'Unexpected response from authentication server. Please verify the API configuration and try again.'
-      );
-    }
-    return completeAuthSession({
-      access_token: data.access_token,
-      csrf_token: data.csrf_token,
-      user: data.user as User,
-    });
-  };
+  const login = useCallback(
+    async (
+      username: string,
+      password: string,
+      portal: 'standard' | 'manager' = 'standard'
+    ): Promise<User> => {
+      const endpoint = portal === 'manager' ? '/auth/manager/login' : '/auth/login';
+      const resp = await api.post(endpoint, { username, password, portal });
+      const data = resp.data?.data;
+      if (!data?.access_token || !data?.user) {
+        throw new Error(
+          'Unexpected response from authentication server. Please verify the API configuration and try again.'
+        );
+      }
+      return completeAuthSession({
+        access_token: data.access_token,
+        csrf_token: data.csrf_token,
+        user: data.user as User,
+      });
+    },
+    [completeAuthSession]
+  );
 
-  const logout = async () => {
+  const logout = useCallback(async () => {
     try {
       await api.post('/auth/logout');
     } catch {
@@ -184,49 +188,58 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setSessionError(null);
       setUser(null);
     }
-  };
+  }, []);
 
-  const changePassword = async (
-    currentPassword: string,
-    newPassword: string
-  ): Promise<User> => {
-    const resp = await api.post('/auth/change-password', {
-      current_password: currentPassword,
-      new_password: newPassword,
-    });
-    const data = resp.data?.data;
-    if (!data?.access_token || !data?.user) {
-      throw new Error('Unexpected response while updating password. Please try again.');
-    }
-    return completeAuthSession({
-      access_token: data.access_token,
-      csrf_token: data.csrf_token,
-      user: data.user as User,
-    });
-  };
+  const changePassword = useCallback(
+    async (currentPassword: string, newPassword: string): Promise<User> => {
+      const resp = await api.post('/auth/change-password', {
+        current_password: currentPassword,
+        new_password: newPassword,
+      });
+      const data = resp.data?.data;
+      if (!data?.access_token || !data?.user) {
+        throw new Error('Unexpected response while updating password. Please try again.');
+      }
+      return completeAuthSession({
+        access_token: data.access_token,
+        csrf_token: data.csrf_token,
+        user: data.user as User,
+      });
+    },
+    [completeAuthSession]
+  );
 
-  const refreshUser = async () => {
+  const refreshUser = useCallback(async () => {
     const resp = await api.get('/auth/me');
     setUser(resp.data?.data?.user ?? null);
-  };
+  }, []);
 
-  return (
-    <AuthContext.Provider
-      value={{
-        user,
-        loading,
-        sessionError,
-        login,
-        completeAuthSession,
-        logout,
-        changePassword,
-        refreshUser,
-        retrySessionRestore: bootstrapSession,
-      }}
-    >
-      {children}
-    </AuthContext.Provider>
+  const contextValue = useMemo<AuthContextValue>(
+    () => ({
+      user,
+      loading,
+      sessionError,
+      login,
+      completeAuthSession,
+      logout,
+      changePassword,
+      refreshUser,
+      retrySessionRestore: bootstrapSession,
+    }),
+    [
+      user,
+      loading,
+      sessionError,
+      login,
+      completeAuthSession,
+      logout,
+      changePassword,
+      refreshUser,
+      bootstrapSession,
+    ]
   );
+
+  return <AuthContext.Provider value={contextValue}>{children}</AuthContext.Provider>;
 };
 
 export function useAuth(): AuthContextValue {

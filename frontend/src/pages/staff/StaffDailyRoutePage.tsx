@@ -24,7 +24,7 @@ import { LoadingSpinner } from '../../components/LoadingSpinner';
 import { Modal } from '../../components/Modal';
 import { StatusBadge } from '../../components/StatusBadge';
 import { useToast } from '../../context/ToastContext';
-import { api, extractApiError } from '../../services/api';
+import { api, extractApiError, isRequestCanceled } from '../../services/api';
 import {
   StaffDailyRouteAvailableCustomer,
   StaffDailyRouteResponse,
@@ -105,25 +105,33 @@ export const StaffDailyRoutePage: React.FC = () => {
   }, []);
 
   const fetchRoute = useCallback(
-    async (dateValue: string) => {
+    async (dateValue: string, signal?: AbortSignal) => {
       setLoading(true);
       setError(null);
       try {
         const res = await api.get<{ data: StaffDailyRouteResponse }>('/staff-portal/route', {
           params: { date: dateValue },
+          signal,
         });
+        if (signal?.aborted) return;
         applyServerRoute(res.data.data);
       } catch (err) {
-        setError(extractApiError(err, 'Unable to load your daily route.'));
+        if (!isRequestCanceled(err)) {
+          setError(extractApiError(err, 'Unable to load your daily route.'));
+        }
       } finally {
-        setLoading(false);
+        if (!signal?.aborted) setLoading(false);
       }
     },
     [applyServerRoute]
   );
 
   useEffect(() => {
-    void fetchRoute(selectedDate);
+    const controller = new AbortController();
+    void fetchRoute(selectedDate, controller.signal);
+    return () => {
+      controller.abort();
+    };
   }, [fetchRoute, selectedDate]);
 
   const fetchAvailableCustomers = useCallback(

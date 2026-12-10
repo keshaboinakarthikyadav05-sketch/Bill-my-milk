@@ -6,7 +6,7 @@ import { LoadingSpinner } from '../../components/LoadingSpinner';
 import { Modal } from '../../components/Modal';
 import { StatusBadge } from '../../components/StatusBadge';
 import { useToast } from '../../context/ToastContext';
-import { api, extractApiError } from '../../services/api';
+import { api, extractApiError, isRequestCanceled } from '../../services/api';
 import { Customer, MonthlyBill, PaginationMeta, PaymentRecord } from '../../types';
 import { formatINR, todayIST } from '../../utils/format';
 
@@ -33,42 +33,71 @@ export const PaymentsPage: React.FC = () => {
   const [voidTarget, setVoidTarget] = useState<PaymentRecord | null>(null);
   const [voidReason, setVoidReason] = useState('');
 
-  const loadPayments = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [payResp, custResp] = await Promise.all([
-        api.get(`/payments?page=${page}&per_page=20&include_voided=true`),
-        api.get('/customers?per_page=100'),
-      ]);
-      setPayments(payResp.data?.data ?? []);
-      setMeta(payResp.data?.meta ?? null);
-      const custs: Customer[] = custResp.data?.data ?? [];
-      setCustomers(custs);
-      if (custs.length > 0 && !form.customer_id) {
-        setForm((prev) => ({ ...prev, customer_id: custs[0].id }));
+  useEffect(() => {
+    const controller = new AbortController();
+    api
+      .get('/customers?per_page=100', { signal: controller.signal })
+      .then((custResp) => {
+        if (controller.signal.aborted) return;
+        const custs: Customer[] = custResp.data?.data ?? [];
+        setCustomers(custs);
+        if (custs.length > 0) {
+          setForm((prev) => (prev.customer_id ? prev : { ...prev, customer_id: custs[0].id }));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      controller.abort();
+    };
+  }, []);
+
+  const loadPayments = useCallback(
+    async (signal?: AbortSignal) => {
+      setLoading(true);
+      try {
+        const payResp = await api.get(`/payments?page=${page}&per_page=20&include_voided=true`, {
+          signal,
+        });
+        if (signal?.aborted) return;
+        setPayments(payResp.data?.data ?? []);
+        setMeta(payResp.data?.meta ?? null);
+      } catch (err) {
+        if (!isRequestCanceled(err)) {
+          showToast(extractApiError(err), 'error');
+        }
+      } finally {
+        if (!signal?.aborted) setLoading(false);
       }
-    } catch (err) {
-      showToast(extractApiError(err), 'error');
-    } finally {
-      setLoading(false);
-    }
-  }, [page, form.customer_id, showToast]);
+    },
+    [page, showToast]
+  );
 
   useEffect(() => {
-    loadPayments();
+    const controller = new AbortController();
+    void loadPayments(controller.signal);
+    return () => {
+      controller.abort();
+    };
   }, [loadPayments]);
 
   useEffect(() => {
     if (!form.customer_id || !createOpen) return;
+    const controller = new AbortController();
     api
-      .get(`/customers/${form.customer_id}/bills`)
+      .get(`/customers/${form.customer_id}/bills`, { signal: controller.signal })
       .then((resp) => {
+        if (controller.signal.aborted) return;
         const unpaid = (resp.data?.data ?? []).filter(
           (b: MonthlyBill) => b.is_current && b.payment_status !== 'paid'
         );
         setCustomerBills(unpaid);
       })
-      .catch(() => setCustomerBills([]));
+      .catch((err) => {
+        if (!isRequestCanceled(err)) setCustomerBills([]);
+      });
+    return () => {
+      controller.abort();
+    };
   }, [form.customer_id, createOpen]);
 
   const handleRecordPayment = async (e: React.FormEvent) => {

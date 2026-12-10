@@ -1,9 +1,12 @@
 from datetime import date
+from decimal import Decimal
 import uuid
 import sqlalchemy as sa
+from sqlalchemy.orm import joinedload
 from extensions import db
 from app.models.dairy import (
     Customer,
+    MilkPriceHistory,
     StaffAssignment,
     StaffDailyRouteCompletion,
     StaffDailyRouteItem,
@@ -13,8 +16,12 @@ from app.models.dairy import (
 from app.models.delivery import DailyConsumption
 from app.permissions.decorators import staff_has_customer_access
 from app.services.audit_service import record_audit_log
-from app.services.customer_service import compute_customer_outstanding_balance
+from app.services.customer_service import (
+    compute_customer_outstanding_balance,
+    compute_customer_outstanding_balances_bulk,
+)
 from app.services.price_service import get_current_price_record, get_effective_price
+from app.utils.money import quantize_money
 from app.utils.timezone import business_today, format_business_iso, utc_now
 
 
@@ -40,6 +47,7 @@ def _load_authorized_route_items(staff_id: uuid.UUID) -> list[StaffDailyRouteIte
     return list(
         db.session.scalars(
             sa.select(StaffDailyRouteItem)
+            .options(joinedload(StaffDailyRouteItem.customer).joinedload(Customer.milk_type))
             .join(Customer, Customer.id == StaffDailyRouteItem.customer_id)
             .join(
                 StaffAssignment,
@@ -65,6 +73,8 @@ def get_staff_daily_route(staff: StaffProfile, target_date: date | None = None) 
 
     completions_map: dict[uuid.UUID, StaffDailyRouteCompletion] = {}
     deliveries_map: dict[tuple[uuid.UUID, str], DailyConsumption] = {}
+    price_map: dict[uuid.UUID, Decimal] = {}
+    balances_map: dict[uuid.UUID, Decimal] = {}
 
     if customer_ids:
         comp_rows = db.session.scalars(
@@ -84,17 +94,38 @@ def get_staff_daily_route(staff: StaffProfile, target_date: date | None = None) 
         ).all()
         deliveries_map = {(d.customer_id, d.session): d for d in deliv_rows}
 
+        price_rows = db.session.scalars(
+            sa.select(MilkPriceHistory)
+            .where(MilkPriceHistory.customer_id.in_(customer_ids))
+            .order_by(MilkPriceHistory.customer_id, MilkPriceHistory.effective_from.desc())
+        ).all()
+        cur_price_map: dict[uuid.UUID, Decimal] = {}
+        fallback_price_map: dict[uuid.UUID, Decimal] = {}
+        for pr in price_rows:
+            if pr.customer_id not in fallback_price_map:
+                fallback_price_map[pr.customer_id] = quantize_money(pr.price_per_litre)
+            if pr.effective_to is None and pr.customer_id not in cur_price_map:
+                cur_price_map[pr.customer_id] = quantize_money(pr.price_per_litre)
+            if (
+                pr.customer_id not in price_map
+                and pr.effective_from <= route_date
+                and (pr.effective_to is None or pr.effective_to >= route_date)
+            ):
+                price_map[pr.customer_id] = quantize_money(pr.price_per_litre)
+        for cid in customer_ids:
+            if cid not in price_map:
+                price_map[cid] = cur_price_map.get(cid) or fallback_price_map.get(cid) or Decimal("0.00")
+
+        customers_for_bal = [item.customer for item in items if item.customer is not None]
+        balances_map = compute_customer_outstanding_balances_bulk(customers_for_bal)
+
     serialized_items: list[dict] = []
     for display_seq, item in enumerate(items, start=1):
         cust = item.customer
         if cust is None:
             continue
 
-        eff_price = get_effective_price(cust.id, route_date)
-        if eff_price is None:
-            cur_rec = get_current_price_record(cust.id)
-            eff_price = cur_rec.price_per_litre if cur_rec else 0
-
+        eff_price = price_map.get(cust.id, Decimal("0.00"))
         morning_rec = deliveries_map.get((cust.id, "morning"))
         evening_rec = deliveries_map.get((cust.id, "evening"))
         comp = completions_map.get(cust.id)
@@ -103,7 +134,7 @@ def get_staff_daily_route(staff: StaffProfile, target_date: date | None = None) 
         in_service = cust.service_start_date <= route_date and (
             cust.service_end_date is None or cust.service_end_date >= route_date
         )
-        outstanding = compute_customer_outstanding_balance(cust)
+        outstanding = balances_map.get(cust.id, Decimal("0.00"))
 
         serialized_items.append(
             {
@@ -192,6 +223,7 @@ def get_available_route_customers(staff: StaffProfile, search: str = "") -> list
     """List authorized active customers assigned to this staff member with current route status."""
     stmt = (
         sa.select(Customer)
+        .options(joinedload(Customer.milk_type))
         .join(
             StaffAssignment,
             sa.and_(
@@ -225,12 +257,34 @@ def get_available_route_customers(staff: StaffProfile, search: str = "") -> list
     route_pos_by_customer = {item.customer_id: item.position for item in existing_items}
 
     today = business_today()
+    cids = [c.id for c in customers]
+    price_map: dict[uuid.UUID, Decimal] = {}
+    if cids:
+        price_rows = db.session.scalars(
+            sa.select(MilkPriceHistory)
+            .where(MilkPriceHistory.customer_id.in_(cids))
+            .order_by(MilkPriceHistory.customer_id, MilkPriceHistory.effective_from.desc())
+        ).all()
+        cur_p: dict[uuid.UUID, Decimal] = {}
+        fb_p: dict[uuid.UUID, Decimal] = {}
+        for pr in price_rows:
+            if pr.customer_id not in fb_p:
+                fb_p[pr.customer_id] = quantize_money(pr.price_per_litre)
+            if pr.effective_to is None and pr.customer_id not in cur_p:
+                cur_p[pr.customer_id] = quantize_money(pr.price_per_litre)
+            if (
+                pr.customer_id not in price_map
+                and pr.effective_from <= today
+                and (pr.effective_to is None or pr.effective_to >= today)
+            ):
+                price_map[pr.customer_id] = quantize_money(pr.price_per_litre)
+        for cid in cids:
+            if cid not in price_map:
+                price_map[cid] = cur_p.get(cid) or fb_p.get(cid) or Decimal("0.00")
+
     out: list[dict] = []
     for c in customers:
-        eff_price = get_effective_price(c.id, today)
-        if eff_price is None:
-            cur_rec = get_current_price_record(c.id)
-            eff_price = cur_rec.price_per_litre if cur_rec else 0
+        eff_price = price_map.get(c.id, Decimal("0.00"))
 
         pos = route_pos_by_customer.get(c.id)
         out.append(

@@ -1,11 +1,6 @@
 from io import BytesIO
 from pathlib import Path
 import sqlalchemy as sa
-from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-from reportlab.lib.units import mm
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from extensions import db
 from app.models.billing import InvoiceFileRecord, MonthlyBill
 from app.storage import get_invoice_storage
@@ -28,12 +23,6 @@ MONTH_NAMES = [
     "December",
 ]
 
-BRAND_GREEN = colors.HexColor("#13603E")
-BRAND_LIGHT = colors.HexColor("#EEF7F1")
-BORDER_GRAY = colors.HexColor("#CBD5E1")
-SLATE_DARK = colors.HexColor("#0F172A")
-SLATE_MUTED = colors.HexColor("#475569")
-
 
 def _pdf_currency(amount) -> str:
     # Helvetica does not include Unicode U+20B9; use 'Rs.' with Indian grouping
@@ -41,6 +30,18 @@ def _pdf_currency(amount) -> str:
 
 
 def render_invoice_pdf_bytes(bill: MonthlyBill) -> bytes:
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    BRAND_GREEN = colors.HexColor("#13603E")
+    BRAND_LIGHT = colors.HexColor("#EEF7F1")
+    BORDER_GRAY = colors.HexColor("#CBD5E1")
+    SLATE_DARK = colors.HexColor("#0F172A")
+    SLATE_MUTED = colors.HexColor("#475569")
+
     buffer = BytesIO()
     doc = SimpleDocTemplate(
         buffer,

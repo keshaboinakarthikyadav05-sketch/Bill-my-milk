@@ -40,18 +40,28 @@ def customer_dashboard():
     month_start = date(today.year, today.month, 1)
     month_end = date(today.year, today.month, last_day)
 
-    month_recs = db.session.scalars(
-        sa.select(DailyConsumption).where(
+    month_agg = db.session.execute(
+        sa.select(
+            sa.func.coalesce(sa.func.sum(DailyConsumption.quantity_ml), 0),
+            sa.func.coalesce(
+                sa.func.sum(
+                    sa.func.round(
+                        sa.cast(DailyConsumption.quantity_ml, sa.Numeric(14, 4))
+                        * DailyConsumption.applicable_price_per_litre
+                        / sa.literal(1000),
+                        2,
+                    )
+                ),
+                0,
+            ),
+        ).where(
             DailyConsumption.customer_id == customer.id,
             DailyConsumption.delivery_date >= month_start,
             DailyConsumption.delivery_date <= month_end,
         )
-    ).all()
-    month_ml = sum(r.quantity_ml for r in month_recs)
-    month_charges = sum(
-        (compute_daily_charge(r.quantity_ml, r.applicable_price_per_litre) for r in month_recs),
-        Decimal("0.00"),
-    )
+    ).first()
+    month_ml = int(month_agg[0] or 0) if month_agg else 0
+    month_charges = quantize_money(month_agg[1] if month_agg else 0)
 
     previous_outstanding = compute_prior_unpaid_balance(
         customer, today.year, today.month

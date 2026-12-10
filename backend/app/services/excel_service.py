@@ -3,32 +3,17 @@ from datetime import date
 from decimal import Decimal
 from io import BytesIO
 import uuid
-import openpyxl
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
 import sqlalchemy as sa
+from sqlalchemy.orm import joinedload
 from extensions import db
 from app.models.billing import MonthlyBill, Payment
 from app.models.dairy import Customer, MilkType, StaffAssignment, StaffProfile
 from app.models.delivery import DailyConsumption
-from app.services.customer_service import compute_customer_outstanding_balance
-from app.services.staff_service import get_staff_daily_stats
+from app.services.customer_service import compute_customer_outstanding_balances_bulk
+from app.services.staff_service import get_bulk_staff_daily_stats
 from app.utils.money import compute_daily_charge, quantize_money
 from app.utils.timezone import business_today
 
-HEADER_FILL = PatternFill("solid", fgColor="13603E")
-SUBHEADER_FILL = PatternFill("solid", fgColor="EEF7F1")
-TOTAL_FILL = PatternFill("solid", fgColor="D7F2E2")
-HEADER_FONT = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-TITLE_FONT = Font(name="Calibri", size=14, bold=True, color="13603E")
-SUBTITLE_FONT = Font(name="Calibri", size=10, italic=True, color="475569")
-BOLD_FONT = Font(name="Calibri", size=10, bold=True)
-THIN_BORDER = Border(
-    left=Side(style="thin", color="CBD5E1"),
-    right=Side(style="thin", color="CBD5E1"),
-    top=Side(style="thin", color="CBD5E1"),
-    bottom=Side(style="thin", color="CBD5E1"),
-)
 INR_FMT = "₹#,##0.00"
 LITRE_FMT = "0.000"
 
@@ -43,6 +28,23 @@ def _build_workbook(
     litre_cols: set[int] | None = None,
     totals_row: list | None = None,
 ) -> bytes:
+    import openpyxl
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    HEADER_FILL = PatternFill("solid", fgColor="13603E")
+    TOTAL_FILL = PatternFill("solid", fgColor="D7F2E2")
+    HEADER_FONT = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    TITLE_FONT = Font(name="Calibri", size=14, bold=True, color="13603E")
+    SUBTITLE_FONT = Font(name="Calibri", size=10, italic=True, color="475569")
+    BOLD_FONT = Font(name="Calibri", size=10, bold=True)
+    THIN_BORDER = Border(
+        left=Side(style="thin", color="CBD5E1"),
+        right=Side(style="thin", color="CBD5E1"),
+        top=Side(style="thin", color="CBD5E1"),
+        bottom=Side(style="thin", color="CBD5E1"),
+    )
+
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Report"
@@ -136,6 +138,10 @@ def generate_excel_report(
         )
         stmt = (
             sa.select(DailyConsumption)
+            .options(
+                joinedload(DailyConsumption.customer).joinedload(Customer.milk_type),
+                joinedload(DailyConsumption.staff),
+            )
             .where(DailyConsumption.delivery_date == ref_date)
             .order_by(DailyConsumption.session.asc(), DailyConsumption.created_at.asc())
         )
@@ -210,26 +216,48 @@ def generate_excel_report(
 
     if report_type == "monthly_consumption":
         customers = db.session.scalars(
-            sa.select(Customer).order_by(Customer.full_name.asc())
+            sa.select(Customer)
+            .options(joinedload(Customer.milk_type))
+            .order_by(Customer.full_name.asc())
         ).all()
+        agg_rows = db.session.execute(
+            sa.select(
+                DailyConsumption.customer_id,
+                DailyConsumption.session,
+                sa.func.coalesce(sa.func.sum(DailyConsumption.quantity_ml), 0),
+                sa.func.coalesce(
+                    sa.func.sum(
+                        sa.func.round(
+                            sa.cast(DailyConsumption.quantity_ml, sa.Numeric(14, 4))
+                            * DailyConsumption.applicable_price_per_litre
+                            / sa.literal(1000),
+                            2,
+                        )
+                    ),
+                    0,
+                ),
+            )
+            .where(
+                DailyConsumption.delivery_date >= month_start,
+                DailyConsumption.delivery_date <= month_end,
+            )
+            .group_by(DailyConsumption.customer_id, DailyConsumption.session)
+        ).all()
+        cust_agg: dict[uuid.UUID, dict] = {}
+        for cid, sess, sum_ml, sum_chg in agg_rows:
+            bucket = cust_agg.setdefault(cid, {"morning": 0, "evening": 0, "charges": Decimal("0.00")})
+            bucket[sess] += int(sum_ml or 0)
+            bucket["charges"] += quantize_money(sum_chg)
+
         rows = []
         grand_litres = Decimal("0.000")
         grand_charges = Decimal("0.00")
         for c in customers:
-            recs = db.session.scalars(
-                sa.select(DailyConsumption).where(
-                    DailyConsumption.customer_id == c.id,
-                    DailyConsumption.delivery_date >= month_start,
-                    DailyConsumption.delivery_date <= month_end,
-                )
-            ).all()
-            m_ml = sum(r.quantity_ml for r in recs if r.session == "morning")
-            e_ml = sum(r.quantity_ml for r in recs if r.session == "evening")
+            bucket = cust_agg.get(c.id)
+            m_ml = bucket["morning"] if bucket else 0
+            e_ml = bucket["evening"] if bucket else 0
             tot_ml = m_ml + e_ml
-            charges = sum(
-                (compute_daily_charge(r.quantity_ml, r.applicable_price_per_litre) for r in recs),
-                Decimal("0.00"),
-            )
+            charges = bucket["charges"] if bucket else Decimal("0.00")
             litres = Decimal(tot_ml) / Decimal(1000)
             grand_litres += litres
             grand_charges += charges
@@ -280,6 +308,7 @@ def generate_excel_report(
     if report_type == "customer_billing":
         bills = db.session.scalars(
             sa.select(MonthlyBill)
+            .options(joinedload(MonthlyBill.customer))
             .where(
                 MonthlyBill.billing_year == ref_year,
                 MonthlyBill.billing_month == ref_month,
@@ -348,6 +377,7 @@ def generate_excel_report(
     if report_type == "payment_collection":
         payments = db.session.scalars(
             sa.select(Payment)
+            .options(joinedload(Payment.customer), joinedload(Payment.target_bill))
             .where(
                 Payment.payment_date >= month_start,
                 Payment.payment_date <= month_end,
@@ -406,25 +436,26 @@ def generate_excel_report(
         customers = db.session.scalars(
             sa.select(Customer).order_by(Customer.full_name.asc())
         ).all()
+        balances_map = compute_customer_outstanding_balances_bulk(customers)
+        assign_rows = db.session.execute(
+            sa.select(StaffAssignment.customer_id, StaffProfile.full_name)
+            .join(StaffProfile, StaffProfile.id == StaffAssignment.staff_id)
+            .where(StaffAssignment.is_active.is_(True))
+        ).all()
+        staff_name_by_cust = {cid: sname for cid, sname in assign_rows}
         rows = []
         total_outstanding = Decimal("0.00")
         for c in customers:
-            bal = compute_customer_outstanding_balance(c)
+            bal = balances_map.get(c.id, Decimal("0.00"))
             if bal > Decimal("0.00"):
                 total_outstanding += bal
-                assignment = db.session.scalar(
-                    sa.select(StaffAssignment).where(
-                        StaffAssignment.customer_id == c.id,
-                        StaffAssignment.is_active.is_(True),
-                    )
-                )
                 rows.append(
                     [
                         c.customer_code,
                         c.full_name,
                         c.whatsapp_number,
                         c.area or "",
-                        assignment.staff.full_name if assignment and assignment.staff else "Unassigned",
+                        staff_name_by_cust.get(c.id, "Unassigned"),
                         "Active" if c.is_active else "Inactive",
                         float(bal),
                     ]
@@ -459,18 +490,29 @@ def generate_excel_report(
         staff_list = db.session.scalars(
             sa.select(StaffProfile).order_by(StaffProfile.full_name.asc())
         ).all()
+        daily_stats_map = {
+            row["staff_id"]: row for row in get_bulk_staff_daily_stats(staff_list, ref_date)
+        }
+        month_rows = db.session.execute(
+            sa.select(
+                DailyConsumption.staff_id,
+                sa.func.coalesce(sa.func.sum(DailyConsumption.quantity_ml), 0),
+            )
+            .where(
+                DailyConsumption.staff_id.isnot(None),
+                DailyConsumption.delivery_date >= month_start,
+                DailyConsumption.delivery_date <= month_end,
+            )
+            .group_by(DailyConsumption.staff_id)
+        ).all()
+        month_ml_by_staff = {sid: int(val or 0) for sid, val in month_rows}
+
         rows = []
         total_litres = Decimal("0.000")
         for s in staff_list:
-            daily = get_staff_daily_stats(s, ref_date)
-            month_ml = db.session.scalar(
-                sa.select(sa.func.coalesce(sa.func.sum(DailyConsumption.quantity_ml), 0)).where(
-                    DailyConsumption.staff_id == s.id,
-                    DailyConsumption.delivery_date >= month_start,
-                    DailyConsumption.delivery_date <= month_end,
-                )
-            )
-            month_litres = Decimal(month_ml or 0) / Decimal(1000)
+            daily = daily_stats_map[str(s.id)]
+            month_ml = month_ml_by_staff.get(s.id, 0)
+            month_litres = Decimal(month_ml) / Decimal(1000)
             total_litres += month_litres
             rows.append(
                 [
@@ -520,26 +562,47 @@ def generate_excel_report(
 
     if report_type == "milk_type_totals":
         milk_types = db.session.scalars(sa.select(MilkType).order_by(MilkType.name.asc())).all()
+        mt_rows = db.session.execute(
+            sa.select(
+                Customer.milk_type_id,
+                DailyConsumption.session,
+                sa.func.count(DailyConsumption.id),
+                sa.func.coalesce(sa.func.sum(DailyConsumption.quantity_ml), 0),
+                sa.func.coalesce(
+                    sa.func.sum(
+                        sa.func.round(
+                            sa.cast(DailyConsumption.quantity_ml, sa.Numeric(14, 4))
+                            * DailyConsumption.applicable_price_per_litre
+                            / sa.literal(1000),
+                            2,
+                        )
+                    ),
+                    0,
+                ),
+            )
+            .join(Customer, Customer.id == DailyConsumption.customer_id)
+            .where(
+                DailyConsumption.delivery_date >= month_start,
+                DailyConsumption.delivery_date <= month_end,
+            )
+            .group_by(Customer.milk_type_id, DailyConsumption.session)
+        ).all()
+        mt_agg: dict[uuid.UUID, dict] = {}
+        for mt_id, sess, cnt, sum_ml, sum_rev in mt_rows:
+            b = mt_agg.setdefault(mt_id, {"cnt": 0, "morning": 0, "evening": 0, "rev": Decimal("0.00")})
+            b["cnt"] += int(cnt or 0)
+            b[sess] += int(sum_ml or 0)
+            b["rev"] += quantize_money(sum_rev)
+
         rows = []
         grand_litres = Decimal("0.000")
         grand_revenue = Decimal("0.00")
         for mt in milk_types:
-            recs = db.session.scalars(
-                sa.select(DailyConsumption)
-                .join(Customer, Customer.id == DailyConsumption.customer_id)
-                .where(
-                    Customer.milk_type_id == mt.id,
-                    DailyConsumption.delivery_date >= month_start,
-                    DailyConsumption.delivery_date <= month_end,
-                )
-            ).all()
-            m_ml = sum(r.quantity_ml for r in recs if r.session == "morning")
-            e_ml = sum(r.quantity_ml for r in recs if r.session == "evening")
+            b = mt_agg.get(mt.id)
+            m_ml = b["morning"] if b else 0
+            e_ml = b["evening"] if b else 0
             tot_ml = m_ml + e_ml
-            rev = sum(
-                (compute_daily_charge(r.quantity_ml, r.applicable_price_per_litre) for r in recs),
-                Decimal("0.00"),
-            )
+            rev = b["rev"] if b else Decimal("0.00")
             litres = Decimal(tot_ml) / Decimal(1000)
             grand_litres += litres
             grand_revenue += rev
@@ -548,7 +611,7 @@ def generate_excel_report(
                     mt.code,
                     mt.name,
                     float(mt.default_price_per_litre),
-                    len(recs),
+                    b["cnt"] if b else 0,
                     float(Decimal(m_ml) / Decimal(1000)),
                     float(Decimal(e_ml) / Decimal(1000)),
                     float(litres),

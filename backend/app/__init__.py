@@ -1,12 +1,15 @@
 from datetime import timedelta, timezone as dt_tz
 import logging
+import time
 import uuid
 import click
-from flask import Flask, request
+import sqlalchemy as sa
+from flask import Flask, g, request
 from flask_jwt_extended.exceptions import JWTExtendedException
 from flask_limiter.errors import RateLimitExceeded
 from marshmallow import ValidationError
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import joinedload
 from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
@@ -57,7 +60,7 @@ def create_app(config_name: str | None = None) -> Flask:
                 "supports_credentials": True,
                 "allow_headers": ["Content-Type", "Authorization", "X-CSRF-TOKEN"],
                 "methods": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-                "expose_headers": ["Content-Disposition"],
+                "expose_headers": ["Content-Disposition", "X-Response-Time-Ms"],
             }
         },
     )
@@ -67,6 +70,7 @@ def create_app(config_name: str | None = None) -> Flask:
 
     _register_jwt_handlers()
     _register_error_handlers(flask_app)
+    _register_performance_monitoring(flask_app)
     _register_security_headers(flask_app)
     register_blueprints(flask_app)
     _register_cli_commands(flask_app)
@@ -95,11 +99,20 @@ def _register_jwt_handlers():
         except (ValueError, TypeError):
             return True
 
-        user = db.session.get(User, user_uuid)
+        user = db.session.scalar(
+            sa.select(User)
+            .options(
+                joinedload(User.customer_profile),
+                joinedload(User.staff_profile),
+                joinedload(User.creator),
+            )
+            .where(User.id == user_uuid)
+        )
         if user is None or not user.is_active:
             return True
         if user.role == "customer" and user.customer_profile and user.customer_profile.is_deleted:
             return True
+        g._jwt_user = user
 
         if session_id:
             try:
@@ -109,6 +122,7 @@ def _register_jwt_handlers():
             session = db.session.get(UserSession, session_uuid)
             if session is None or session.revoked_at is not None:
                 return True
+            g._jwt_session = session
 
             now = utc_now()
             expires_at = _as_utc(session.expires_at)
@@ -224,6 +238,56 @@ def _register_error_handlers(flask_app: Flask):
         return error_response(
             "An unexpected internal error occurred.", 500, "INTERNAL_SERVER_ERROR"
         )
+
+
+def _register_performance_monitoring(flask_app: Flask):
+    perf_logger = logging.getLogger("billmymilk.perf")
+
+    @flask_app.before_request
+    def _perf_before_request():
+        g._perf_start = time.perf_counter()
+        g._perf_timestamp = utc_now().isoformat()
+
+    @flask_app.after_request
+    def _perf_after_request(response):
+        start = getattr(g, "_perf_start", None)
+        if start is None:
+            return response
+
+        duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        response.headers.setdefault("X-Response-Time-Ms", f"{duration_ms:.2f}")
+
+        if not flask_app.config.get("ENABLE_PERF_LOGGING", True) or request.method == "OPTIONS":
+            return response
+
+        threshold_ms = float(flask_app.config.get("SLOW_REQUEST_THRESHOLD_MS", 2000))
+        ts = getattr(g, "_perf_timestamp", utc_now().isoformat())
+        endpoint_name = request.endpoint or "-"
+        # Log strictly safe operational fields (no query strings, cookies, tokens, or payloads)
+        msg = (
+            "method=%s endpoint=%s path=%s status=%s duration_ms=%.2f timestamp=%s"
+        )
+        if duration_ms >= threshold_ms:
+            perf_logger.warning(
+                "SLOW_REQUEST " + msg,
+                request.method,
+                endpoint_name,
+                request.path,
+                response.status_code,
+                duration_ms,
+                ts,
+            )
+        else:
+            perf_logger.info(
+                "REQUEST " + msg,
+                request.method,
+                endpoint_name,
+                request.path,
+                response.status_code,
+                duration_ms,
+                ts,
+            )
+        return response
 
 
 def _register_security_headers(flask_app: Flask):

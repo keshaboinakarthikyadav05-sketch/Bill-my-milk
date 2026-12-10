@@ -3,6 +3,7 @@ import hmac
 import uuid
 import sqlalchemy as sa
 from flask import Blueprint, current_app, g, jsonify, request
+from sqlalchemy.orm import joinedload
 from flask_jwt_extended import (
     create_access_token,
     create_refresh_token,
@@ -115,7 +116,13 @@ def _authenticate_user_for_login(
 ):
     ident = username_or_email.strip().lower()
     user = db.session.scalar(
-        sa.select(User).where(
+        sa.select(User)
+        .options(
+            joinedload(User.customer_profile),
+            joinedload(User.staff_profile),
+            joinedload(User.creator),
+        )
+        .where(
             sa.or_(
                 sa.func.lower(User.username) == ident,
                 sa.and_(User.email.isnot(None), sa.func.lower(User.email) == ident),
@@ -326,7 +333,15 @@ def refresh():
     except (ValueError, TypeError):
         return error_response("Invalid refresh session.", 401, "INVALID_TOKEN")
 
-    user = db.session.get(User, user_uuid)
+    user = db.session.scalar(
+        sa.select(User)
+        .options(
+            joinedload(User.customer_profile),
+            joinedload(User.staff_profile),
+            joinedload(User.creator),
+        )
+        .where(User.id == user_uuid)
+    )
     active_session = db.session.get(UserSession, session_uuid)
     now = utc_now()
 

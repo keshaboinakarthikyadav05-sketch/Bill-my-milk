@@ -38,29 +38,61 @@ def _validate_customer_schedule_for_date(
         )
 
 
+def serialize_deliveries_bulk(records: list[DailyConsumption]) -> list[dict]:
+    if not records:
+        return []
+
+    cust_ids = list({r.customer_id for r in records})
+    staff_ids = list({r.staff_id for r in records if r.staff_id is not None})
+
+    cust_rows = db.session.execute(
+        sa.select(Customer.id, Customer.full_name, Customer.customer_code, Customer.area).where(
+            Customer.id.in_(cust_ids)
+        )
+    ).all()
+    cust_map = {cid: (fname, code, area) for cid, fname, code, area in cust_rows}
+
+    staff_map: dict[uuid.UUID, str] = {}
+    if staff_ids:
+        staff_rows = db.session.execute(
+            sa.select(StaffProfile.id, StaffProfile.full_name).where(
+                StaffProfile.id.in_(staff_ids)
+            )
+        ).all()
+        staff_map = {sid: sname for sid, sname in staff_rows}
+
+    out: list[dict] = []
+    for record in records:
+        charge = compute_daily_charge(record.quantity_ml, record.applicable_price_per_litre)
+        cinfo = cust_map.get(record.customer_id)
+        out.append(
+            {
+                "id": str(record.id),
+                "customer_id": str(record.customer_id),
+                "customer_name": cinfo[0] if cinfo else None,
+                "customer_code": cinfo[1] if cinfo else None,
+                "area": cinfo[2] if cinfo else None,
+                "staff_id": str(record.staff_id) if record.staff_id else None,
+                "staff_name": staff_map.get(record.staff_id) if record.staff_id else None,
+                "delivery_date": record.delivery_date.isoformat(),
+                "session": record.session,
+                "status": record.status,
+                "quantity_ml": record.quantity_ml,
+                "quantity_litres": f"{record.quantity_ml / 1000:.3f}",
+                "applicable_price_per_litre": f"{record.applicable_price_per_litre:.2f}",
+                "charge": f"{charge:.2f}",
+                "notes": record.notes,
+                "is_corrected": record.is_corrected,
+                "correction_reason": record.correction_reason,
+                "corrected_at": record.corrected_at.isoformat() if record.corrected_at else None,
+                "created_at": record.created_at.isoformat() if record.created_at else None,
+            }
+        )
+    return out
+
+
 def serialize_delivery(record: DailyConsumption) -> dict:
-    charge = compute_daily_charge(record.quantity_ml, record.applicable_price_per_litre)
-    return {
-        "id": str(record.id),
-        "customer_id": str(record.customer_id),
-        "customer_name": record.customer.full_name if record.customer else None,
-        "customer_code": record.customer.customer_code if record.customer else None,
-        "area": record.customer.area if record.customer else None,
-        "staff_id": str(record.staff_id) if record.staff_id else None,
-        "staff_name": record.staff.full_name if record.staff else None,
-        "delivery_date": record.delivery_date.isoformat(),
-        "session": record.session,
-        "status": record.status,
-        "quantity_ml": record.quantity_ml,
-        "quantity_litres": f"{record.quantity_ml / 1000:.3f}",
-        "applicable_price_per_litre": f"{record.applicable_price_per_litre:.2f}",
-        "charge": f"{charge:.2f}",
-        "notes": record.notes,
-        "is_corrected": record.is_corrected,
-        "correction_reason": record.correction_reason,
-        "corrected_at": record.corrected_at.isoformat() if record.corrected_at else None,
-        "created_at": record.created_at.isoformat() if record.created_at else None,
-    }
+    return serialize_deliveries_bulk([record])[0]
 
 
 def _create_consumption_row(

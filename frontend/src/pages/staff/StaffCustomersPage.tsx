@@ -7,7 +7,8 @@ import { Modal } from '../../components/Modal';
 import { StatusBadge } from '../../components/StatusBadge';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
-import { api, extractApiError } from '../../services/api';
+import { useDebouncedValue } from '../../hooks/useDebouncedValue';
+import { api, extractApiError, isRequestCanceled } from '../../services/api';
 import { Customer, DeliveryRecord } from '../../types';
 import { formatINR, formatLitres, todayIST } from '../../utils/format';
 
@@ -16,6 +17,7 @@ export const StaffCustomersPage: React.FC = () => {
   const { showToast } = useToast();
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [search, setSearch] = useState('');
+  const debouncedSearch = useDebouncedValue(search, 250);
   const [loading, setLoading] = useState(true);
   const [historyCust, setHistoryCust] = useState<Customer | null>(null);
   const [historyRows, setHistoryRows] = useState<DeliveryRecord[]>([]);
@@ -27,22 +29,32 @@ export const StaffCustomersPage: React.FC = () => {
 
   const canRecordPayments = Boolean(user?.staff_profile?.can_record_payments);
 
-  const loadCustomers = useCallback(async () => {
-    setLoading(true);
-    try {
-      const params = new URLSearchParams({ per_page: '100' });
-      if (search.trim()) params.set('q', search.trim());
-      const resp = await api.get(`/customers?${params.toString()}`);
-      setCustomers(resp.data?.data ?? []);
-    } catch (err) {
-      showToast(extractApiError(err), 'error');
-    } finally {
-      setLoading(false);
-    }
-  }, [search, showToast]);
+  const loadCustomers = useCallback(
+    async (signal?: AbortSignal) => {
+      setLoading(true);
+      try {
+        const params = new URLSearchParams({ per_page: '100' });
+        if (debouncedSearch.trim()) params.set('q', debouncedSearch.trim());
+        const resp = await api.get(`/customers?${params.toString()}`, { signal });
+        if (signal?.aborted) return;
+        setCustomers(resp.data?.data ?? []);
+      } catch (err) {
+        if (!isRequestCanceled(err)) {
+          showToast(extractApiError(err), 'error');
+        }
+      } finally {
+        if (!signal?.aborted) setLoading(false);
+      }
+    },
+    [debouncedSearch, showToast]
+  );
 
   useEffect(() => {
-    loadCustomers();
+    const controller = new AbortController();
+    void loadCustomers(controller.signal);
+    return () => {
+      controller.abort();
+    };
   }, [loadCustomers]);
 
   const openHistory = async (c: Customer) => {

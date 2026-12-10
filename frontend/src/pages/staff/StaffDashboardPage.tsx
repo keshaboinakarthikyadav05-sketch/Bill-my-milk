@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { CheckCircle2, ClipboardCheck, Clock, Milk, Users } from 'lucide-react';
 import { LoadingSpinner } from '../../components/LoadingSpinner';
 import { useToast } from '../../context/ToastContext';
-import { api, extractApiError } from '../../services/api';
+import { api, extractApiError, isRequestCanceled } from '../../services/api';
 import { StaffDailyStats } from '../../types';
 import { formatLitres, todayIST } from '../../utils/format';
 
@@ -14,19 +14,21 @@ export const StaffDashboardPage: React.FC = () => {
   const [date, setDate] = useState(todayIST());
 
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
     setLoading(true);
     api
-      .get(`/staff-portal/dashboard?date=${date}`)
+      .get(`/staff-portal/dashboard?date=${date}`, { signal: controller.signal })
       .then((resp) => {
-        if (active) setStats(resp.data?.data ?? null);
+        if (!controller.signal.aborted) setStats(resp.data?.data ?? null);
       })
-      .catch((err) => showToast(extractApiError(err), 'error'))
+      .catch((err) => {
+        if (!isRequestCanceled(err)) showToast(extractApiError(err), 'error');
+      })
       .finally(() => {
-        if (active) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       });
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [date, showToast]);
 

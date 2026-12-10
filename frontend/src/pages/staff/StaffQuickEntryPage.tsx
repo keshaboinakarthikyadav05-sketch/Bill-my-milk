@@ -4,7 +4,7 @@ import { EmptyState } from '../../components/EmptyState';
 import { LoadingSpinner } from '../../components/LoadingSpinner';
 import { StatusBadge } from '../../components/StatusBadge';
 import { useToast } from '../../context/ToastContext';
-import { api, extractApiError } from '../../services/api';
+import { api, extractApiError, isRequestCanceled } from '../../services/api';
 import { Customer, DeliveryRecord } from '../../types';
 import { formatLitres, todayIST } from '../../utils/format';
 
@@ -38,25 +38,35 @@ export const StaffQuickEntryPage: React.FC = () => {
   const [bulkSaving, setBulkSaving] = useState(false);
   const [loading, setLoading] = useState(true);
 
-  const loadWorklist = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [pendResp, savedResp] = await Promise.all([
-        api.get(`/deliveries/pending?date=${deliveryDate}&session=${session}`),
-        api.get(`/deliveries?date=${deliveryDate}&session=${session}&per_page=100`),
-      ]);
-      setPendingCustomers(pendResp.data?.data?.customers ?? []);
-      setSavedRecords(savedResp.data?.data ?? []);
-    } catch (err) {
-      showToast(extractApiError(err), 'error');
-    } finally {
-      setLoading(false);
-    }
-  }, [deliveryDate, session, showToast]);
+  const loadWorklist = useCallback(
+    async (signal?: AbortSignal) => {
+      setLoading(true);
+      try {
+        const [pendResp, savedResp] = await Promise.all([
+          api.get(`/deliveries/pending?date=${deliveryDate}&session=${session}`, { signal }),
+          api.get(`/deliveries?date=${deliveryDate}&session=${session}&per_page=100`, { signal }),
+        ]);
+        if (signal?.aborted) return;
+        setPendingCustomers(pendResp.data?.data?.customers ?? []);
+        setSavedRecords(savedResp.data?.data ?? []);
+      } catch (err) {
+        if (!isRequestCanceled(err)) {
+          showToast(extractApiError(err), 'error');
+        }
+      } finally {
+        if (!signal?.aborted) setLoading(false);
+      }
+    },
+    [deliveryDate, session, showToast]
+  );
 
   useEffect(() => {
+    const controller = new AbortController();
     setDrafts({});
-    loadWorklist();
+    void loadWorklist(controller.signal);
+    return () => {
+      controller.abort();
+    };
   }, [loadWorklist]);
 
   const setCustomerDraft = (

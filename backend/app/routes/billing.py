@@ -22,6 +22,7 @@ from app.services.billing_service import (
     recalculate_draft_bill,
     revise_finalized_bill,
     serialize_bill,
+    serialize_bills_bulk,
 )
 from app.utils.money import to_decimal
 from app.utils.responses import error_response, paginate_query, success_response
@@ -70,7 +71,7 @@ def list_bills():
         MonthlyBill.created_at.desc(),
     )
     items, meta = paginate_query(query, page=page, per_page=per_page)
-    return success_response(data=[serialize_bill(b) for b in items], meta=meta)
+    return success_response(data=serialize_bills_bulk(items), meta=meta)
 
 
 @billing_bp.get("/<bill_id>")

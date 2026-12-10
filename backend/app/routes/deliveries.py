@@ -13,12 +13,13 @@ from app.schemas.delivery import (
     BulkDeliverySchema,
     DeliveryEntrySchema,
 )
-from app.services.customer_service import serialize_customer
+from app.services.customer_service import serialize_customers_bulk
 from app.services.delivery_service import (
     admin_correct_delivery,
     get_pending_deliveries,
     record_bulk_deliveries,
     record_single_delivery,
+    serialize_deliveries_bulk,
     serialize_delivery,
 )
 from app.utils.responses import error_response, paginate_query, success_response
@@ -92,7 +93,7 @@ def list_deliveries():
         DailyConsumption.delivery_date.desc(), DailyConsumption.created_at.desc()
     )
     items, meta = paginate_query(query, page=page, per_page=per_page)
-    return success_response(data=[serialize_delivery(r) for r in items], meta=meta)
+    return success_response(data=serialize_deliveries_bulk(items), meta=meta)
 
 
 @deliveries_bp.get("/pending")
@@ -121,10 +122,9 @@ def pending_deliveries():
             "date": target_date.isoformat(),
             "session": session,
             "pending_count": len(pending),
-            "customers": [
-                serialize_customer(c, include_balance=False, target_date=target_date)
-                for c in pending
-            ],
+            "customers": serialize_customers_bulk(
+                pending, include_balance=False, target_date=target_date
+            ),
         }
     )
 
@@ -139,7 +139,14 @@ def daily_summary():
     except ValueError:
         return error_response("Invalid date format. Use YYYY-MM-DD.", 422, "INVALID_DATE")
 
-    stmt = sa.select(DailyConsumption).where(DailyConsumption.delivery_date == target_date)
+    stmt = sa.select(
+        DailyConsumption.session,
+        sa.func.count(DailyConsumption.id),
+        sa.func.coalesce(
+            sa.func.sum(sa.case((DailyConsumption.status == "not_taken", 1), else_=0)), 0
+        ),
+        sa.func.coalesce(sa.func.sum(DailyConsumption.quantity_ml), 0),
+    ).where(DailyConsumption.delivery_date == target_date)
     if user.role == "staff":
         staff_profile = get_current_staff_profile(user)
         if staff_profile is None:
@@ -150,14 +157,16 @@ def daily_summary():
         )
         stmt = stmt.where(DailyConsumption.customer_id.in_(assigned_subq))
 
-    records = db.session.scalars(stmt).all()
-    morning_ml = sum(r.quantity_ml for r in records if r.session == "morning")
-    evening_ml = sum(r.quantity_ml for r in records if r.session == "evening")
-    not_taken_count = sum(1 for r in records if r.status == "not_taken")
+    rows = db.session.execute(stmt.group_by(DailyConsumption.session)).all()
+    entries_count = sum(int(cnt or 0) for _, cnt, _, _ in rows)
+    not_taken_count = sum(int(nt or 0) for _, _, nt, _ in rows)
+    ml_by_sess = {sess: int(ml or 0) for sess, _, _, ml in rows}
+    morning_ml = ml_by_sess.get("morning", 0)
+    evening_ml = ml_by_sess.get("evening", 0)
     return success_response(
         data={
             "date": target_date.isoformat(),
-            "entries_count": len(records),
+            "entries_count": entries_count,
             "not_taken_count": not_taken_count,
             "morning_ml": morning_ml,
             "morning_litres": f"{morning_ml / 1000:.3f}",

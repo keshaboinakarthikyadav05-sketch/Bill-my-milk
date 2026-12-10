@@ -1,6 +1,6 @@
 import React from 'react';
 import { Navigate, Outlet, useLocation } from 'react-router-dom';
-import { LoadingSpinner } from '../components/LoadingSpinner';
+import { PageSkeleton } from '../components/PageSkeleton';
 import { useAuth } from '../context/AuthContext';
 import { UserRole } from '../types';
 
@@ -20,8 +20,8 @@ export const ProtectedRoute: React.FC<{
 
   if (loading) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-50">
-        <LoadingSpinner label="Restoring your Bill My Milk session..." />
+      <div className="min-h-screen bg-slate-50 pt-6">
+        <PageSkeleton label="Restoring your Bill My Milk session..." />
       </div>
     );
   }

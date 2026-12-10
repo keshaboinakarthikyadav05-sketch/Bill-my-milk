@@ -20,10 +20,10 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { LoadingSpinner } from '../../components/LoadingSpinner';
+import { PageSkeleton } from '../../components/PageSkeleton';
 import { StatusBadge } from '../../components/StatusBadge';
 import { useToast } from '../../context/ToastContext';
-import { api, downloadBlobFromApi, extractApiError } from '../../services/api';
+import { api, downloadBlobFromApi, extractApiError, isRequestCanceled } from '../../services/api';
 import { MonthlyBill, PaymentRecord, StaffDailyStats } from '../../types';
 import { formatINR, formatLitres, formatMonthYear } from '../../utils/format';
 
@@ -67,23 +67,25 @@ export const AdminDashboardPage: React.FC = () => {
   const { showToast } = useToast();
 
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
     (async () => {
       try {
-        const resp = await api.get('/admin/dashboard');
-        if (active) setData(resp.data?.data ?? null);
+        const resp = await api.get('/admin/dashboard', { signal: controller.signal });
+        if (!controller.signal.aborted) setData(resp.data?.data ?? null);
       } catch (err) {
-        if (active) setError(extractApiError(err, 'Failed to load dashboard.'));
+        if (!isRequestCanceled(err) && !controller.signal.aborted) {
+          setError(extractApiError(err, 'Failed to load dashboard.'));
+        }
       } finally {
-        if (active) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       }
     })();
     return () => {
-      active = false;
+      controller.abort();
     };
   }, []);
 
-  if (loading) return <LoadingSpinner label="Loading live dairy metrics..." />;
+  if (loading) return <PageSkeleton label="Loading live dairy metrics..." />;
   if (error || !data) {
     return (
       <div className="rounded-2xl border border-red-200 bg-red-50 p-6 text-sm text-red-800">

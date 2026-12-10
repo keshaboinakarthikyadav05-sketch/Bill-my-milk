@@ -211,6 +211,12 @@ api.interceptors.response.use(
   }
 );
 
+export function isRequestCanceled(err: unknown): boolean {
+  if (axios.isCancel(err)) return true;
+  if (axios.isAxiosError(err) && err.code === 'ERR_CANCELED') return true;
+  return err instanceof Error && err.name === 'CanceledError';
+}
+
 export function extractApiError(err: unknown, fallback = 'Request failed.'): string {
   if (axios.isAxiosError(err)) {
     const status = err.response?.status;

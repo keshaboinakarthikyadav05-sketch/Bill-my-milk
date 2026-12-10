@@ -7,7 +7,8 @@ import { LoadingSpinner } from '../../components/LoadingSpinner';
 import { Modal } from '../../components/Modal';
 import { StatusBadge } from '../../components/StatusBadge';
 import { useToast } from '../../context/ToastContext';
-import { api, extractApiError } from '../../services/api';
+import { useDebouncedValue } from '../../hooks/useDebouncedValue';
+import { api, extractApiError, isRequestCanceled } from '../../services/api';
 import {
   CorrectionRequest,
   Customer,
@@ -31,6 +32,7 @@ export const DeliveriesPage: React.FC = () => {
   const [custMeta, setCustMeta] = useState<PaginationMeta | null>(null);
   const [custPage, setCustPage] = useState(1);
   const [custSearch, setCustSearch] = useState('');
+  const debouncedCustSearch = useDebouncedValue(custSearch, 250);
   const [custStatus, setCustStatus] = useState('all');
   const [custStaff, setCustStaff] = useState('');
   const [staffList, setStaffList] = useState<StaffMember[]>([]);
@@ -68,65 +70,81 @@ export const DeliveriesPage: React.FC = () => {
   const [reviewNotes, setReviewNotes] = useState('');
 
   useEffect(() => {
+    const controller = new AbortController();
     api
-      .get('/staff?per_page=100')
-      .then((res) => setStaffList(res.data?.data ?? []))
+      .get('/staff?per_page=100&include_stats=false', { signal: controller.signal })
+      .then((res) => {
+        if (!controller.signal.aborted) setStaffList(res.data?.data ?? []);
+      })
       .catch(() => {});
+    return () => {
+      controller.abort();
+    };
   }, []);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const custParams = new URLSearchParams({
-        page: String(custPage),
-        per_page: '20',
-        status: custStatus,
-      });
-      if (custSearch.trim()) custParams.set('q', custSearch.trim());
-      if (custStaff) custParams.set('staff_id', custStaff);
+  const loadData = useCallback(
+    async (signal?: AbortSignal) => {
+      setLoading(true);
+      try {
+        const custParams = new URLSearchParams({
+          page: String(custPage),
+          per_page: '20',
+          status: custStatus,
+        });
+        if (debouncedCustSearch.trim()) custParams.set('q', debouncedCustSearch.trim());
+        if (custStaff) custParams.set('staff_id', custStaff);
 
-      const delParams = new URLSearchParams({
-        page: String(page),
-        per_page: '25',
-      });
-      if (dateFilter) delParams.set('date', dateFilter);
-      if (sessionFilter) delParams.set('session', sessionFilter);
-      if (statusFilter) delParams.set('status', statusFilter);
+        const delParams = new URLSearchParams({
+          page: String(page),
+          per_page: '25',
+        });
+        if (dateFilter) delParams.set('date', dateFilter);
+        if (sessionFilter) delParams.set('session', sessionFilter);
+        if (statusFilter) delParams.set('status', statusFilter);
 
-      const [custResp, reqResp, delResp] = await Promise.all([
-        api.get(`/customers?${custParams.toString()}`),
-        api.get('/correction-requests?per_page=50'),
-        tab === 'records'
-          ? api.get(`/deliveries?${delParams.toString()}`)
-          : Promise.resolve({ data: { data: [], meta: null } }),
-      ]);
-      setCustomers(custResp.data?.data ?? []);
-      setCustMeta(custResp.data?.meta ?? null);
-      setRequests(reqResp.data?.data ?? []);
-      if (tab === 'records') {
-        setDeliveries(delResp.data?.data ?? []);
-        setMeta(delResp.data?.meta ?? null);
+        const [custResp, reqResp, delResp] = await Promise.all([
+          api.get(`/customers?${custParams.toString()}`, { signal }),
+          api.get('/correction-requests?per_page=50', { signal }),
+          tab === 'records'
+            ? api.get(`/deliveries?${delParams.toString()}`, { signal })
+            : Promise.resolve({ data: { data: [], meta: null } }),
+        ]);
+        if (signal?.aborted) return;
+        setCustomers(custResp.data?.data ?? []);
+        setCustMeta(custResp.data?.meta ?? null);
+        setRequests(reqResp.data?.data ?? []);
+        if (tab === 'records') {
+          setDeliveries(delResp.data?.data ?? []);
+          setMeta(delResp.data?.meta ?? null);
+        }
+      } catch (err) {
+        if (!isRequestCanceled(err)) {
+          showToast(extractApiError(err), 'error');
+        }
+      } finally {
+        if (!signal?.aborted) setLoading(false);
       }
-    } catch (err) {
-      showToast(extractApiError(err), 'error');
-    } finally {
-      setLoading(false);
-    }
-  }, [
-    custPage,
-    custStatus,
-    custSearch,
-    custStaff,
-    tab,
-    page,
-    dateFilter,
-    sessionFilter,
-    statusFilter,
-    showToast,
-  ]);
+    },
+    [
+      custPage,
+      custStatus,
+      debouncedCustSearch,
+      custStaff,
+      tab,
+      page,
+      dateFilter,
+      sessionFilter,
+      statusFilter,
+      showToast,
+    ]
+  );
 
   useEffect(() => {
-    loadData();
+    const controller = new AbortController();
+    void loadData(controller.signal);
+    return () => {
+      controller.abort();
+    };
   }, [loadData]);
 
   const updatePeriod = (y: number, m: number) => {

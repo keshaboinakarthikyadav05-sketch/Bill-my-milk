@@ -2,6 +2,7 @@ from datetime import date
 import uuid
 import sqlalchemy as sa
 from flask import Blueprint, g, request
+from sqlalchemy.orm import joinedload
 from extensions import db
 from app.models.dairy import Customer, StaffAssignment, StaffProfile
 from app.models.delivery import DailyConsumption
@@ -17,8 +18,8 @@ from app.schemas.staff import (
     StaffRouteStartSchema,
     StaffUpdateSchema,
 )
-from app.services.customer_service import serialize_customer
-from app.services.delivery_service import serialize_delivery
+from app.services.customer_service import serialize_customer, serialize_customers_bulk
+from app.services.delivery_service import serialize_deliveries_bulk
 from app.services.staff_route_service import (
     add_customer_to_staff_route,
     get_available_route_customers,
@@ -31,6 +32,7 @@ from app.services.staff_route_service import (
 from app.services.staff_service import (
     assign_customers_to_staff,
     create_staff,
+    get_bulk_staff_daily_stats,
     get_staff_daily_stats,
     reset_staff_password,
     update_staff,
@@ -51,7 +53,7 @@ def list_staff():
     status = request.args.get("status", "all").lower()
     search = (request.args.get("q") or "").strip()
 
-    query = db.session.query(StaffProfile)
+    query = db.session.query(StaffProfile).options(joinedload(StaffProfile.user))
     if status == "active":
         query = query.filter(StaffProfile.is_active.is_(True))
     elif status == "inactive":
@@ -69,11 +71,18 @@ def list_staff():
 
     query = query.order_by(StaffProfile.full_name.asc())
     items, meta = paginate_query(query, page=page, per_page=per_page)
-    today = business_today()
+    include_stats = request.args.get("include_stats", "true").lower() == "true"
+    stats_by_staff: dict[str, dict] = {}
+    if include_stats and items:
+        today = business_today()
+        stats_by_staff = {
+            row["staff_id"]: row for row in get_bulk_staff_daily_stats(items, today)
+        }
     data = []
     for s in items:
         d = s.to_dict()
-        d["today_stats"] = get_staff_daily_stats(s, today)
+        if include_stats:
+            d["today_stats"] = stats_by_staff.get(str(s.id))
         data.append(d)
     return success_response(data=data, meta=meta)
 
@@ -122,7 +131,7 @@ def get_staff_route(staff_id: str):
 
     data = staff.to_dict()
     data["today_stats"] = get_staff_daily_stats(staff, business_today())
-    data["assigned_customers"] = [serialize_customer(c, include_balance=False) for c in assigned]
+    data["assigned_customers"] = serialize_customers_bulk(assigned, include_balance=False)
     return success_response(data=data)
 
 
@@ -195,6 +204,27 @@ def staff_monthly_report(staff_id: str):
     start_d = date(year, month, 1)
     end_d = date(year, month, last_day)
 
+    agg = db.session.execute(
+        sa.select(
+            sa.func.count(DailyConsumption.id),
+            sa.func.coalesce(
+                sa.func.sum(sa.case((DailyConsumption.status == "not_taken", 1), else_=0)), 0
+            ),
+            sa.func.coalesce(
+                sa.func.sum(sa.case((DailyConsumption.is_corrected.is_(True), 1), else_=0)), 0
+            ),
+            sa.func.coalesce(sa.func.sum(DailyConsumption.quantity_ml), 0),
+        ).where(
+            DailyConsumption.staff_id == staff.id,
+            DailyConsumption.delivery_date >= start_d,
+            DailyConsumption.delivery_date <= end_d,
+        )
+    ).first()
+    total_entries = int(agg[0] or 0) if agg else 0
+    not_taken_count = int(agg[1] or 0) if agg else 0
+    corrected_count = int(agg[2] or 0) if agg else 0
+    total_ml = int(agg[3] or 0) if agg else 0
+
     records = db.session.scalars(
         sa.select(DailyConsumption)
         .where(
@@ -203,23 +233,20 @@ def staff_monthly_report(staff_id: str):
             DailyConsumption.delivery_date <= end_d,
         )
         .order_by(DailyConsumption.delivery_date.desc(), DailyConsumption.session.asc())
+        .limit(200)
     ).all()
-
-    total_ml = sum(r.quantity_ml for r in records)
-    corrected_count = sum(1 for r in records if r.is_corrected)
-    not_taken_count = sum(1 for r in records if r.status == "not_taken")
 
     return success_response(
         data={
             "staff": staff.to_dict(),
             "year": year,
             "month": month,
-            "total_entries": len(records),
+            "total_entries": total_entries,
             "not_taken_entries": not_taken_count,
             "corrected_entries": corrected_count,
             "total_ml": total_ml,
             "total_litres": f"{total_ml / 1000:.3f}",
-            "deliveries": [serialize_delivery(r) for r in records[:200]],
+            "deliveries": serialize_deliveries_bulk(records),
         }
     )
 
@@ -228,7 +255,11 @@ def staff_monthly_report(staff_id: str):
 @role_required("admin")
 def list_assignments():
     active_only = request.args.get("active_only", "true").lower() == "true"
-    stmt = sa.select(StaffAssignment).order_by(StaffAssignment.created_at.desc())
+    stmt = (
+        sa.select(StaffAssignment)
+        .options(joinedload(StaffAssignment.customer), joinedload(StaffAssignment.staff))
+        .order_by(StaffAssignment.created_at.desc())
+    )
     if active_only:
         stmt = stmt.where(StaffAssignment.is_active.is_(True))
     rows = db.session.scalars(stmt).all()

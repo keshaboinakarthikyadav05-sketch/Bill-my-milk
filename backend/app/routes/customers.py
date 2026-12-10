@@ -21,6 +21,7 @@ from app.services.customer_service import (
     reset_customer_password,
     restore_customer,
     serialize_customer,
+    serialize_customers_bulk,
     soft_delete_customer,
     update_customer,
 )
@@ -119,7 +120,7 @@ def list_customers():
     items, meta = paginate_query(query, page=page, per_page=per_page)
     include_bal = user.role == "admin"
     return success_response(
-        data=[serialize_customer(c, include_balance=include_bal) for c in items],
+        data=serialize_customers_bulk(items, include_balance=include_bal),
         meta=meta,
     )
 

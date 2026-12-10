@@ -114,6 +114,14 @@ class UserSession(db.Model):
 
     user = relationship("User", back_populates="sessions")
 
+    __table_args__ = (
+        sa.Index(
+            "ix_user_sessions_active_user",
+            "user_id",
+            postgresql_where=sa.text("revoked_at IS NULL"),
+        ),
+    )
+
 
 class ManagerActivityLog(db.Model):
     __tablename__ = "manager_activity_logs"

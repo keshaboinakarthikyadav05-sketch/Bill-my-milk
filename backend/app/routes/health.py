@@ -11,10 +11,20 @@ health_bp = Blueprint("health", __name__, url_prefix="/api/v1")
 def health_check():
     """Health check endpoint verifying application and database connectivity."""
     try:
-        db.session.execute(sa.text("SELECT 1"))
+        if db.engine.dialect.name == "postgresql":
+            schema_ready = bool(
+                db.session.scalar(
+                    sa.text(
+                        "SELECT to_regclass('public.users') IS NOT NULL "
+                        "AND to_regclass('public.stored_files') IS NOT NULL"
+                    )
+                )
+            )
+        else:
+            db.session.execute(sa.text("SELECT 1"))
+            inspector = sa.inspect(db.engine)
+            schema_ready = inspector.has_table("users") and inspector.has_table("stored_files")
         db_status = "healthy"
-        inspector = sa.inspect(db.engine)
-        schema_ready = inspector.has_table("users") and inspector.has_table("stored_files")
     except Exception:
         return error_response(
             "Database health check failed.",

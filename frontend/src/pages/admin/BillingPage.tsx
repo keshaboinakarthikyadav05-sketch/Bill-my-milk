@@ -18,7 +18,7 @@ import { LoadingSpinner } from '../../components/LoadingSpinner';
 import { Modal } from '../../components/Modal';
 import { StatusBadge } from '../../components/StatusBadge';
 import { useToast } from '../../context/ToastContext';
-import { api, downloadBlobFromApi, extractApiError } from '../../services/api';
+import { api, downloadBlobFromApi, extractApiError, isRequestCanceled } from '../../services/api';
 import { Customer, MonthlyBill, PaginationMeta } from '../../types';
 import {
   currentMonthYearIST,
@@ -70,36 +70,56 @@ export const BillingPage: React.FC = () => {
   const [reviseReason, setReviseReason] = useState('');
   const [recentFinalizedBanner, setRecentFinalizedBanner] = useState(false);
 
-  const loadBills = useCallback(async () => {
-    setLoading(true);
-    try {
-      const params = new URLSearchParams({
-        page: String(page),
-        per_page: '20',
-        year: String(year),
-        month: String(month),
-      });
-      if (statusFilter) params.set('payment_status', statusFilter);
-      const [billsResp, custResp] = await Promise.all([
-        api.get(`/billing?${params.toString()}`),
-        api.get('/customers?per_page=100'),
-      ]);
-      setBills(billsResp.data?.data ?? []);
-      setMeta(billsResp.data?.meta ?? null);
-      const custs: Customer[] = custResp.data?.data ?? [];
-      setCustomers(custs);
-      if (custs.length > 0 && !selectedCustomerId) {
-        setSelectedCustomerId(custs[0].id);
+  useEffect(() => {
+    const controller = new AbortController();
+    api
+      .get('/customers?per_page=100', { signal: controller.signal })
+      .then((custResp) => {
+        if (controller.signal.aborted) return;
+        const custs: Customer[] = custResp.data?.data ?? [];
+        setCustomers(custs);
+        if (custs.length > 0) {
+          setSelectedCustomerId((prev) => prev || custs[0].id);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      controller.abort();
+    };
+  }, []);
+
+  const loadBills = useCallback(
+    async (signal?: AbortSignal) => {
+      setLoading(true);
+      try {
+        const params = new URLSearchParams({
+          page: String(page),
+          per_page: '20',
+          year: String(year),
+          month: String(month),
+        });
+        if (statusFilter) params.set('payment_status', statusFilter);
+        const billsResp = await api.get(`/billing?${params.toString()}`, { signal });
+        if (signal?.aborted) return;
+        setBills(billsResp.data?.data ?? []);
+        setMeta(billsResp.data?.meta ?? null);
+      } catch (err) {
+        if (!isRequestCanceled(err)) {
+          showToast(extractApiError(err), 'error');
+        }
+      } finally {
+        if (!signal?.aborted) setLoading(false);
       }
-    } catch (err) {
-      showToast(extractApiError(err), 'error');
-    } finally {
-      setLoading(false);
-    }
-  }, [page, year, month, statusFilter, selectedCustomerId, showToast]);
+    },
+    [page, year, month, statusFilter, showToast]
+  );
 
   useEffect(() => {
-    loadBills();
+    const controller = new AbortController();
+    void loadBills(controller.signal);
+    return () => {
+      controller.abort();
+    };
   }, [loadBills]);
 
   const handlePreviewSingle = async () => {

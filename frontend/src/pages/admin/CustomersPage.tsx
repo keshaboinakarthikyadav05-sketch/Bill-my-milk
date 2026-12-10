@@ -21,7 +21,8 @@ import { LoadingSpinner } from '../../components/LoadingSpinner';
 import { Modal } from '../../components/Modal';
 import { StatusBadge } from '../../components/StatusBadge';
 import { useToast } from '../../context/ToastContext';
-import { api, extractApiError } from '../../services/api';
+import { useDebouncedValue } from '../../hooks/useDebouncedValue';
+import { api, extractApiError, isRequestCanceled } from '../../services/api';
 import {
   Customer,
   DeliveryRecord,
@@ -43,6 +44,7 @@ export const CustomersPage: React.FC = () => {
   const [loading, setLoading] = useState(true);
 
   const [search, setSearch] = useState('');
+  const debouncedSearch = useDebouncedValue(search, 250);
   const [statusFilter, setStatusFilter] = useState('all');
   const [staffFilter, setStaffFilter] = useState('');
   const [page, setPage] = useState(1);
@@ -96,12 +98,13 @@ export const CustomersPage: React.FC = () => {
     opening_balance: '0.00',
   });
 
-  const loadMetadata = useCallback(async () => {
+  const loadMetadata = useCallback(async (signal?: AbortSignal) => {
     try {
       const [mtResp, stResp] = await Promise.all([
-        api.get('/milk-types?active_only=true'),
-        api.get('/staff?per_page=100'),
+        api.get('/milk-types?active_only=true', { signal }),
+        api.get('/staff?per_page=100&include_stats=false', { signal }),
       ]);
+      if (signal?.aborted) return;
       const mts: MilkType[] = mtResp.data?.data ?? [];
       setMilkTypes(mts);
       setStaffList(stResp.data?.data ?? []);
@@ -117,32 +120,46 @@ export const CustomersPage: React.FC = () => {
     }
   }, []);
 
-  const loadCustomers = useCallback(async () => {
-    setLoading(true);
-    try {
-      const params = new URLSearchParams({
-        page: String(page),
-        per_page: '15',
-        status: statusFilter,
-      });
-      if (search.trim()) params.set('q', search.trim());
-      if (staffFilter) params.set('staff_id', staffFilter);
-      const resp = await api.get(`/customers?${params.toString()}`);
-      setCustomers(resp.data?.data ?? []);
-      setMeta(resp.data?.meta ?? null);
-    } catch (err) {
-      showToast(extractApiError(err, 'Failed to load customers.'), 'error');
-    } finally {
-      setLoading(false);
-    }
-  }, [page, statusFilter, search, staffFilter, showToast]);
+  const loadCustomers = useCallback(
+    async (signal?: AbortSignal) => {
+      setLoading(true);
+      try {
+        const params = new URLSearchParams({
+          page: String(page),
+          per_page: '15',
+          status: statusFilter,
+        });
+        if (debouncedSearch.trim()) params.set('q', debouncedSearch.trim());
+        if (staffFilter) params.set('staff_id', staffFilter);
+        const resp = await api.get(`/customers?${params.toString()}`, { signal });
+        if (signal?.aborted) return;
+        setCustomers(resp.data?.data ?? []);
+        setMeta(resp.data?.meta ?? null);
+      } catch (err) {
+        if (!isRequestCanceled(err)) {
+          showToast(extractApiError(err, 'Failed to load customers.'), 'error');
+        }
+      } finally {
+        if (!signal?.aborted) setLoading(false);
+      }
+    },
+    [page, statusFilter, debouncedSearch, staffFilter, showToast]
+  );
 
   useEffect(() => {
-    loadMetadata();
+    const controller = new AbortController();
+    void loadMetadata(controller.signal);
+    return () => {
+      controller.abort();
+    };
   }, [loadMetadata]);
 
   useEffect(() => {
-    loadCustomers();
+    const controller = new AbortController();
+    void loadCustomers(controller.signal);
+    return () => {
+      controller.abort();
+    };
   }, [loadCustomers]);
 
   const openCreateModal = () => {

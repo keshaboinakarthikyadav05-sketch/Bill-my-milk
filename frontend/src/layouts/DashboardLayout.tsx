@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { Suspense, useState } from 'react';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
+import { PageSkeleton } from '../components/PageSkeleton';
 import {
   BarChart3,
   CheckSquare,
@@ -241,7 +242,9 @@ export const DashboardLayout: React.FC = () => {
           }`}
         >
           <div className="mx-auto max-w-7xl">
-            <Outlet />
+            <Suspense fallback={<PageSkeleton />}>
+              <Outlet />
+            </Suspense>
           </div>
         </main>
 

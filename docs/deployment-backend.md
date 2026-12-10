@@ -17,10 +17,10 @@ Create a **Web Service** linked to your GitHub repository (or deploy via `render
 - **Root Directory**: `backend`
 - **Runtime**: Python 3 (`backend/runtime.txt` specifies `python-3.12.8`)
 - **Build Command**: `pip install -r requirements.txt`
-- **Start Command**: `flask --app wsgi:app db upgrade && gunicorn wsgi:app --bind 0.0.0.0:$PORT --workers 1 --threads 8 --timeout 120`
+- **Start Command**: `gunicorn -c gunicorn.conf.py wsgi:app`
 - **Health Check Path**: `/api/v1/health`
 
-The Blueprint marks `DATABASE_URL` as `sync: false` because it must be supplied from your Supabase project, and does not create an additional Render PostgreSQL database. The start command runs migrations before Gunicorn starts.
+The Blueprint marks `DATABASE_URL` as `sync: false` because it must be supplied from your Supabase project, and does not create an additional Render PostgreSQL database. `gunicorn.conf.py` binds `0.0.0.0:$PORT` with `workers=1`, `worker_class=gthread`, `threads=4`, and runs a fast pre-start Alembic head check so Render Free wake-ups avoid launching a duplicate migration Python process when the schema is already at head.
 
 ## 4. Required Production Environment Variables
 Set these in Render → **Environment** (never commit them):

@@ -163,6 +163,12 @@ class Customer(db.Model):
             "service_end_date IS NULL OR service_end_date >= service_start_date",
             name="valid_service_dates",
         ),
+        sa.Index(
+            "ix_customers_deleted_active_name",
+            "is_deleted",
+            "is_active",
+            "full_name",
+        ),
     )
 
 
@@ -199,6 +205,12 @@ class StaffAssignment(db.Model):
             "uq_active_staff_assignment_per_customer",
             "customer_id",
             unique=True,
+            postgresql_where=sa.text("is_active = true"),
+        ),
+        sa.Index(
+            "ix_staff_assignments_staff_active_customer",
+            "staff_id",
+            "customer_id",
             postgresql_where=sa.text("is_active = true"),
         ),
     )
@@ -240,6 +252,7 @@ class MilkPriceHistory(db.Model):
             unique=True,
             postgresql_where=sa.text("effective_to IS NULL"),
         ),
+        sa.Index("ix_milk_price_customer_from", "customer_id", "effective_from"),
     )
 
     def to_dict(self) -> dict:
@@ -264,7 +277,6 @@ class StaffDailyRouteItem(db.Model):
         sa.Uuid(as_uuid=True),
         sa.ForeignKey("staff_profiles.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     customer_id = db.Column(
         sa.Uuid(as_uuid=True),
@@ -286,7 +298,6 @@ class StaffDailyRouteItem(db.Model):
         sa.UniqueConstraint("staff_id", "customer_id", name="uq_staff_route_staff_customer"),
         sa.UniqueConstraint("staff_id", "position", name="uq_staff_route_staff_position"),
         sa.CheckConstraint("position >= 1", name="positive_route_position"),
-        sa.Index("ix_staff_route_staff_position", "staff_id", "position"),
     )
 
 
@@ -300,7 +311,6 @@ class StaffDailyRouteRun(db.Model):
         sa.Uuid(as_uuid=True),
         sa.ForeignKey("staff_profiles.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     route_date = db.Column(sa.Date, nullable=False, index=True)
     status = db.Column(sa.String(20), nullable=False, default="in_progress")
@@ -332,7 +342,6 @@ class StaffDailyRouteCompletion(db.Model):
         sa.Uuid(as_uuid=True),
         sa.ForeignKey("staff_profiles.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     customer_id = db.Column(
         sa.Uuid(as_uuid=True),
