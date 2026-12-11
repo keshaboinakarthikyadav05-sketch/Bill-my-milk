@@ -74,6 +74,13 @@ def is_valid_phone(raw_phone: str | None) -> bool:
     return bool(PHONE_RE.match(normalized))
 
 
+def is_strict_ten_digit_phone(raw_phone: str | None) -> bool:
+    """Validate strictly 10 numeric digits (0-9 only, no country code, spaces, or symbols)."""
+    if not isinstance(raw_phone, str):
+        return False
+    return bool(TEN_DIGIT_RE.match(raw_phone))
+
+
 def normalize_indian_e164_phone(
     raw_phone: str | None,
 ) -> tuple[str | None, list[str], str | None]:

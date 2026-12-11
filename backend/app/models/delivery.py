@@ -6,6 +6,7 @@ from app.utils.timezone import utc_now
 
 DELIVERY_SESSIONS = ("morning", "evening")
 DELIVERY_STATUSES = ("delivered", "not_taken")
+DELIVERY_ENTRY_TYPES = ("REGULAR", "ADD", "NOT_TAKEN")
 CORRECTION_REQUEST_STATUSES = ("pending", "approved", "rejected")
 
 
@@ -34,7 +35,9 @@ class DailyConsumption(db.Model):
     status = db.Column(
         sa.Enum(*DELIVERY_STATUSES, name="delivery_status"), nullable=False
     )
+    entry_type = db.Column(sa.String(20), nullable=True)
     applicable_price_per_litre = db.Column(sa.Numeric(10, 2), nullable=False)
+    amount = db.Column(sa.Numeric(12, 2), nullable=True)
     notes = db.Column(sa.String(255), nullable=True)
 
     is_corrected = db.Column(sa.Boolean, nullable=False, default=False)
@@ -64,6 +67,14 @@ class DailyConsumption(db.Model):
             "(status = 'not_taken' AND quantity_ml = 0) OR "
             "(status = 'delivered' AND quantity_ml > 0)",
             name="status_matches_quantity",
+        ),
+        sa.CheckConstraint(
+            "entry_type IS NULL OR entry_type IN ('REGULAR', 'ADD', 'NOT_TAKEN')",
+            name="valid_delivery_entry_type",
+        ),
+        sa.CheckConstraint(
+            "amount IS NULL OR amount >= 0",
+            name="non_negative_delivery_amount",
         ),
         sa.Index("ix_daily_consumption_date_session", "delivery_date", "session"),
         sa.Index("ix_daily_consumption_customer_date", "customer_id", "delivery_date"),

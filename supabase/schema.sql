@@ -710,5 +710,21 @@ CREATE UNIQUE INDEX uq_users_google_sub ON users (google_sub) WHERE google_sub I
 
 UPDATE alembic_version SET version_num='7c4f3a07319e' WHERE alembic_version.version_num = '79b909306111';
 
+-- Running upgrade 7c4f3a07319e -> cdcf43807203
+
+ALTER TABLE customers ADD COLUMN regular_milk_quantity_litres NUMERIC(6, 3);
+
+ALTER TABLE customers ADD CONSTRAINT ck_customers_positive_regular_milk_quantity CHECK (regular_milk_quantity_litres IS NULL OR regular_milk_quantity_litres > 0);
+
+ALTER TABLE daily_consumption ADD COLUMN entry_type VARCHAR(20);
+
+ALTER TABLE daily_consumption ADD COLUMN amount NUMERIC(12, 2);
+
+ALTER TABLE daily_consumption ADD CONSTRAINT ck_daily_consumption_valid_delivery_entry_type CHECK (entry_type IS NULL OR entry_type IN ('REGULAR', 'ADD', 'NOT_TAKEN'));
+
+ALTER TABLE daily_consumption ADD CONSTRAINT ck_daily_consumption_non_negative_delivery_amount CHECK (amount IS NULL OR amount >= 0);
+
+UPDATE alembic_version SET version_num='cdcf43807203' WHERE alembic_version.version_num = '7c4f3a07319e';
+
 COMMIT;
 

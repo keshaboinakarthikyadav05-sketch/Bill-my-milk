@@ -1,4 +1,5 @@
 from datetime import date
+from decimal import Decimal
 import uuid
 import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError
@@ -7,7 +8,7 @@ from app.models.dairy import Customer, StaffAssignment, StaffProfile
 from app.models.delivery import CustomerCorrectionRequest, DailyConsumption
 from app.services.audit_service import record_audit_log
 from app.services.price_service import get_effective_price
-from app.utils.money import compute_daily_charge
+from app.utils.money import compute_daily_charge, quantize_money
 from app.utils.timezone import utc_now
 
 
@@ -63,7 +64,14 @@ def serialize_deliveries_bulk(records: list[DailyConsumption]) -> list[dict]:
 
     out: list[dict] = []
     for record in records:
-        charge = compute_daily_charge(record.quantity_ml, record.applicable_price_per_litre)
+        charge = (
+            quantize_money(record.amount)
+            if record.amount is not None
+            else compute_daily_charge(record.quantity_ml, record.applicable_price_per_litre)
+        )
+        entry_type = record.entry_type or (
+            "NOT_TAKEN" if record.status == "not_taken" else "ADD"
+        )
         cinfo = cust_map.get(record.customer_id)
         out.append(
             {
@@ -77,9 +85,11 @@ def serialize_deliveries_bulk(records: list[DailyConsumption]) -> list[dict]:
                 "delivery_date": record.delivery_date.isoformat(),
                 "session": record.session,
                 "status": record.status,
+                "entry_type": entry_type,
                 "quantity_ml": record.quantity_ml,
                 "quantity_litres": f"{record.quantity_ml / 1000:.3f}",
                 "applicable_price_per_litre": f"{record.applicable_price_per_litre:.2f}",
+                "amount": f"{charge:.2f}",
                 "charge": f"{charge:.2f}",
                 "notes": record.notes,
                 "is_corrected": record.is_corrected,
@@ -105,6 +115,7 @@ def _create_consumption_row(
     actor_user_id: uuid.UUID,
     staff_profile: StaffProfile | None = None,
     notes: str | None = None,
+    entry_type: str | None = None,
 ) -> DailyConsumption:
     _validate_customer_schedule_for_date(customer, delivery_date, session)
 
@@ -139,6 +150,16 @@ def _create_consumption_row(
             assigned_staff_id = assignment.staff_id
 
     normalized_ml = 0 if status == "not_taken" else int(quantity_ml)
+    resolved_entry_type = (
+        "NOT_TAKEN"
+        if status == "not_taken"
+        else (entry_type if entry_type in ("REGULAR", "ADD") else "ADD")
+    )
+    calculated_amount = (
+        Decimal("0.00")
+        if status == "not_taken"
+        else compute_daily_charge(normalized_ml, price)
+    )
     record = DailyConsumption(
         customer_id=customer.id,
         staff_id=assigned_staff_id,
@@ -147,7 +168,9 @@ def _create_consumption_row(
         session=session,
         quantity_ml=normalized_ml,
         status=status,
+        entry_type=resolved_entry_type,
         applicable_price_per_litre=price,
+        amount=calculated_amount,
         notes=(notes or "").strip() or None,
     )
     db.session.add(record)
@@ -184,6 +207,7 @@ def record_single_delivery(
         actor_user_id=actor_user_id,
         staff_profile=staff_profile,
         notes=payload.get("notes"),
+        entry_type=payload.get("entry_type"),
     )
     try:
         db.session.flush()
@@ -251,6 +275,7 @@ def record_bulk_deliveries(
                 actor_user_id=actor_user_id,
                 staff_profile=staff_profile,
                 notes=entry.get("notes"),
+                entry_type=entry.get("entry_type"),
             )
             created_records.append(record)
 
@@ -302,6 +327,16 @@ def admin_correct_delivery(
     normalized_ml = 0 if status == "not_taken" else int(quantity_ml)
     record.status = status
     record.quantity_ml = normalized_ml
+    record.entry_type = (
+        "NOT_TAKEN"
+        if status == "not_taken"
+        else ("ADD" if record.entry_type != "REGULAR" else "REGULAR")
+    )
+    record.amount = (
+        Decimal("0.00")
+        if status == "not_taken"
+        else compute_daily_charge(normalized_ml, record.applicable_price_per_litre)
+    )
     if notes is not None:
         record.notes = notes.strip() or None
     record.is_corrected = True

@@ -1,5 +1,5 @@
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import uuid
 import sqlalchemy as sa
 from extensions import db
@@ -23,12 +23,35 @@ from app.utils.passwords import (
 )
 from app.utils.timezone import business_today, utc_now
 from app.utils.validators import (
+    is_strict_ten_digit_phone,
     is_valid_email,
     is_valid_phone,
     normalize_email,
     normalize_phone,
     phone_lookup_variants,
 )
+
+LITRE_PLACES = Decimal("0.001")
+
+
+def normalize_regular_milk_quantity(raw_value) -> Decimal | None:
+    if raw_value is None or raw_value == "":
+        return None
+    try:
+        dec = raw_value if isinstance(raw_value, Decimal) else Decimal(str(raw_value).strip())
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ValueError("Regular daily milk quantity must be a valid positive number.") from exc
+    if not dec.is_finite() or dec <= Decimal("0"):
+        raise ValueError("Regular daily milk quantity must be greater than 0 liters.")
+    if dec > Decimal("100"):
+        raise ValueError("Regular daily milk quantity cannot exceed 100 liters.")
+    return dec.quantize(LITRE_PLACES, rounding=ROUND_HALF_UP)
+
+
+def regular_quantity_to_ml(litres: Decimal | None) -> int | None:
+    if litres is None:
+        return None
+    return int((to_decimal(litres) * Decimal(1000)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 def _next_customer_code() -> str:
@@ -230,6 +253,14 @@ def serialize_customers_bulk(
             "area": customer.area,
             "milk_type_id": str(customer.milk_type_id),
             "milk_type": milk_types_map.get(customer.milk_type_id),
+            "regular_milk_quantity_litres": (
+                f"{Decimal(customer.regular_milk_quantity_litres).quantize(LITRE_PLACES):.3f}"
+                if customer.regular_milk_quantity_litres is not None
+                else None
+            ),
+            "regular_milk_quantity_ml": regular_quantity_to_ml(
+                customer.regular_milk_quantity_litres
+            ),
             "current_price_per_litre": f"{effective_price:.2f}",
             "service_start_date": customer.service_start_date.isoformat(),
             "service_end_date": (
@@ -268,13 +299,18 @@ def serialize_customer(
 
 
 def create_customer(payload: dict, actor_user_id: uuid.UUID) -> tuple[Customer, str]:
-    whatsapp = normalize_phone(payload["whatsapp_number"])
-    if not is_valid_phone(whatsapp):
-        raise ValueError("WhatsApp number must contain 10 to 15 digits.")
+    raw_whatsapp = payload.get("whatsapp_number")
+    if not is_strict_ten_digit_phone(raw_whatsapp):
+        raise ValueError(
+            "WhatsApp number must contain exactly 10 digits (0-9 only, no +91, spaces, or special characters)."
+        )
+    whatsapp = raw_whatsapp
 
     alt_phone = normalize_phone(payload.get("alternate_phone")) or None
     if alt_phone and not is_valid_phone(alt_phone):
         raise ValueError("Alternate phone number must contain 10 to 15 digits.")
+
+    regular_qty = normalize_regular_milk_quantity(payload.get("regular_milk_quantity_litres"))
 
     milk_type = db.session.get(MilkType, payload["milk_type_id"])
     if milk_type is None or not milk_type.is_active:
@@ -353,6 +389,7 @@ def create_customer(payload: dict, actor_user_id: uuid.UUID) -> tuple[Customer, 
         address=payload["address"].strip(),
         area=(payload.get("area") or "").strip() or None,
         milk_type_id=milk_type.id,
+        regular_milk_quantity_litres=regular_qty,
         service_start_date=payload["service_start_date"],
         service_end_date=payload.get("service_end_date"),
         morning_enabled=payload.get("morning_enabled", True),
@@ -397,6 +434,9 @@ def create_customer(payload: dict, actor_user_id: uuid.UUID) -> tuple[Customer, 
             "full_name": customer.full_name,
             "whatsapp_number": customer.whatsapp_number,
             "milk_type_id": str(customer.milk_type_id),
+            "regular_milk_quantity_litres": (
+                f"{regular_qty:.3f}" if regular_qty is not None else None
+            ),
             "price_per_litre": f"{price:.2f}",
         },
     )
@@ -413,6 +453,11 @@ def update_customer(
         "address": customer.address,
         "area": customer.area,
         "milk_type_id": str(customer.milk_type_id),
+        "regular_milk_quantity_litres": (
+            f"{Decimal(customer.regular_milk_quantity_litres):.3f}"
+            if customer.regular_milk_quantity_litres is not None
+            else None
+        ),
         "morning_enabled": customer.morning_enabled,
         "evening_enabled": customer.evening_enabled,
         "is_active": customer.is_active,
@@ -423,10 +468,13 @@ def update_customer(
     }
 
     if "whatsapp_number" in payload:
-        whatsapp = normalize_phone(payload["whatsapp_number"])
-        if not is_valid_phone(whatsapp):
-            raise ValueError("WhatsApp number must contain 10 to 15 digits.")
-        if whatsapp != customer.whatsapp_number:
+        raw_whatsapp = payload["whatsapp_number"]
+        if raw_whatsapp != customer.whatsapp_number:
+            if not is_strict_ten_digit_phone(raw_whatsapp):
+                raise ValueError(
+                    "WhatsApp number must contain exactly 10 digits (0-9 only, no +91, spaces, or special characters)."
+                )
+            whatsapp = raw_whatsapp
             dup_cust = db.session.scalar(
                 sa.select(Customer).where(
                     Customer.whatsapp_number == whatsapp, Customer.id != customer.id
@@ -497,6 +545,11 @@ def update_customer(
         if mt is None or not mt.is_active:
             raise ValueError("Selected milk type is invalid or inactive.")
         customer.milk_type_id = mt.id
+    if "regular_milk_quantity_litres" in payload:
+        reg_qty = normalize_regular_milk_quantity(payload["regular_milk_quantity_litres"])
+        if reg_qty is None:
+            raise ValueError("Regular daily milk quantity must be greater than 0 liters.")
+        customer.regular_milk_quantity_litres = reg_qty
 
     new_start = payload.get("service_start_date", customer.service_start_date)
     new_end = payload.get("service_end_date", customer.service_end_date)
@@ -538,6 +591,11 @@ def update_customer(
         "address": customer.address,
         "area": customer.area,
         "milk_type_id": str(customer.milk_type_id),
+        "regular_milk_quantity_litres": (
+            f"{Decimal(customer.regular_milk_quantity_litres):.3f}"
+            if customer.regular_milk_quantity_litres is not None
+            else None
+        ),
         "morning_enabled": customer.morning_enabled,
         "evening_enabled": customer.evening_enabled,
         "is_active": customer.is_active,
@@ -738,3 +796,48 @@ def restore_customer(
     )
     db.session.commit()
     return customer
+
+
+def bulk_update_regular_quantities(
+    updates: list[dict], actor_user_id: uuid.UUID
+) -> list[Customer]:
+    if not updates:
+        raise ValueError("Provide at least one customer regular quantity update.")
+
+    target_ids = [item["customer_id"] for item in updates]
+    customers_map = {
+        c.id: c
+        for c in db.session.scalars(
+            sa.select(Customer).where(Customer.id.in_(target_ids))
+        ).all()
+    }
+    updated_customers: list[Customer] = []
+    for item in updates:
+        cid = item["customer_id"]
+        cust = customers_map.get(cid)
+        if cust is None or cust.is_deleted:
+            raise ValueError(f"Customer {cid} not found or is archived.")
+        reg_qty = normalize_regular_milk_quantity(item["regular_milk_quantity_litres"])
+        if reg_qty is None:
+            raise ValueError(
+                f"Regular daily milk quantity for {cust.full_name} must be greater than 0 liters."
+            )
+        before_qty = (
+            f"{Decimal(cust.regular_milk_quantity_litres):.3f}"
+            if cust.regular_milk_quantity_litres is not None
+            else None
+        )
+        cust.regular_milk_quantity_litres = reg_qty
+        record_audit_log(
+            action="customer.regular_quantity_updated",
+            entity_type="customer",
+            entity_id=str(cust.id),
+            actor_user_id=actor_user_id,
+            before_state={"regular_milk_quantity_litres": before_qty},
+            after_state={"regular_milk_quantity_litres": f"{reg_qty:.3f}"},
+            reason="Bulk regular daily milk quantity update",
+        )
+        updated_customers.append(cust)
+
+    db.session.commit()
+    return updated_customers

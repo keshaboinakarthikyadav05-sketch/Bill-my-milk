@@ -113,6 +113,7 @@ class Customer(db.Model):
     milk_type_id = db.Column(
         sa.Uuid(as_uuid=True), sa.ForeignKey("milk_types.id"), nullable=False, index=True
     )
+    regular_milk_quantity_litres = db.Column(sa.Numeric(6, 3), nullable=True)
     service_start_date = db.Column(sa.Date, nullable=False)
     service_end_date = db.Column(sa.Date, nullable=True)
     morning_enabled = db.Column(sa.Boolean, nullable=False, default=True)
@@ -163,6 +164,10 @@ class Customer(db.Model):
         sa.CheckConstraint(
             "service_end_date IS NULL OR service_end_date >= service_start_date",
             name="valid_service_dates",
+        ),
+        sa.CheckConstraint(
+            "regular_milk_quantity_litres IS NULL OR regular_milk_quantity_litres > 0",
+            name="positive_regular_milk_quantity",
         ),
         sa.Index(
             "ix_customers_deleted_active_name",

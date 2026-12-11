@@ -1,7 +1,8 @@
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 import uuid
 import sqlalchemy as sa
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload
 from extensions import db
 from app.models.dairy import (
@@ -17,11 +18,14 @@ from app.models.delivery import DailyConsumption
 from app.permissions.decorators import staff_has_customer_access
 from app.services.audit_service import record_audit_log
 from app.services.customer_service import (
+    LITRE_PLACES,
     compute_customer_outstanding_balance,
     compute_customer_outstanding_balances_bulk,
+    regular_quantity_to_ml,
 )
+from app.services.delivery_service import _create_consumption_row, serialize_delivery
 from app.services.price_service import get_current_price_record, get_effective_price
-from app.utils.money import quantize_money
+from app.utils.money import compute_daily_charge, quantize_money
 from app.utils.timezone import business_today, format_business_iso, utc_now
 
 
@@ -64,6 +68,67 @@ def _load_authorized_route_items(staff_id: uuid.UUID) -> list[StaffDailyRouteIte
             .order_by(StaffDailyRouteItem.position.asc(), StaffDailyRouteItem.created_at.asc())
         ).all()
     )
+
+
+def _serialize_route_delivery(rec: DailyConsumption | None) -> dict | None:
+    if rec is None:
+        return None
+    amount = (
+        quantize_money(rec.amount)
+        if rec.amount is not None
+        else compute_daily_charge(rec.quantity_ml, rec.applicable_price_per_litre)
+    )
+    entry_type = rec.entry_type or ("NOT_TAKEN" if rec.status == "not_taken" else "ADD")
+    return {
+        "id": str(rec.id),
+        "status": rec.status,
+        "entry_type": entry_type,
+        "quantity_ml": rec.quantity_ml,
+        "quantity_litres": f"{rec.quantity_ml / 1000:.3f}",
+        "applicable_price_per_litre": f"{rec.applicable_price_per_litre:.2f}",
+        "amount": f"{amount:.2f}",
+    }
+
+
+def _build_session_progress(serialized_items: list[dict], session_name: str) -> dict:
+    enabled_key = "morning_enabled" if session_name == "morning" else "evening_enabled"
+    eligible = [
+        row
+        for row in serialized_items
+        if row["customer"]["in_service_today"] and row["customer"][enabled_key]
+    ]
+    total_customers = len(eligible)
+    saved_count = 0
+    delivered_count = 0
+    not_taken_count = 0
+    total_ml = 0
+    for row in eligible:
+        rec = row["today_deliveries"].get(session_name)
+        if rec is not None:
+            saved_count += 1
+            total_ml += int(rec["quantity_ml"])
+            if rec["status"] == "not_taken":
+                not_taken_count += 1
+            else:
+                delivered_count += 1
+
+    pending_count = max(0, total_customers - saved_count)
+    progress_pct = (
+        round((saved_count / total_customers) * 100.0, 2)
+        if total_customers > 0
+        else 0.0
+    )
+    return {
+        "session": session_name,
+        "total_customers": total_customers,
+        "saved_count": saved_count,
+        "delivered_count": delivered_count,
+        "not_taken_count": not_taken_count,
+        "pending_count": pending_count,
+        "total_ml": total_ml,
+        "total_litres": f"{total_ml / 1000:.3f}",
+        "progress_percentage": progress_pct,
+    }
 
 
 def get_staff_daily_route(staff: StaffProfile, target_date: date | None = None) -> dict:
@@ -154,6 +219,14 @@ def get_staff_daily_route(staff: StaffProfile, target_date: date | None = None) 
                     "address": cust.address,
                     "area": cust.area,
                     "milk_type": cust.milk_type.to_dict() if cust.milk_type else None,
+                    "regular_milk_quantity_litres": (
+                        f"{Decimal(cust.regular_milk_quantity_litres).quantize(LITRE_PLACES):.3f}"
+                        if cust.regular_milk_quantity_litres is not None
+                        else None
+                    ),
+                    "regular_milk_quantity_ml": regular_quantity_to_ml(
+                        cust.regular_milk_quantity_litres
+                    ),
                     "current_price_per_litre": f"{eff_price:.2f}",
                     "morning_enabled": cust.morning_enabled,
                     "evening_enabled": cust.evening_enabled,
@@ -162,26 +235,8 @@ def get_staff_daily_route(staff: StaffProfile, target_date: date | None = None) 
                     "outstanding_balance": f"{outstanding:.2f}",
                 },
                 "today_deliveries": {
-                    "morning": (
-                        {
-                            "id": str(morning_rec.id),
-                            "status": morning_rec.status,
-                            "quantity_ml": morning_rec.quantity_ml,
-                            "quantity_litres": f"{morning_rec.quantity_ml / 1000:.3f}",
-                        }
-                        if morning_rec
-                        else None
-                    ),
-                    "evening": (
-                        {
-                            "id": str(evening_rec.id),
-                            "status": evening_rec.status,
-                            "quantity_ml": evening_rec.quantity_ml,
-                            "quantity_litres": f"{evening_rec.quantity_ml / 1000:.3f}",
-                        }
-                        if evening_rec
-                        else None
-                    ),
+                    "morning": _serialize_route_delivery(morning_rec),
+                    "evening": _serialize_route_delivery(evening_rec),
                 },
             }
         )
@@ -214,6 +269,10 @@ def get_staff_daily_route(staff: StaffProfile, target_date: date | None = None) 
             "completed_stops": completed_stops,
             "pending_stops": pending_stops,
             "completion_percentage": completion_pct,
+        },
+        "session_summary": {
+            "morning": _build_session_progress(serialized_items, "morning"),
+            "evening": _build_session_progress(serialized_items, "evening"),
         },
         "items": serialized_items,
     }
@@ -296,6 +355,11 @@ def get_available_route_customers(staff: StaffProfile, search: str = "") -> list
                 "address": c.address,
                 "area": c.area,
                 "milk_type": c.milk_type.to_dict() if c.milk_type else None,
+                "regular_milk_quantity_litres": (
+                    f"{Decimal(c.regular_milk_quantity_litres).quantize(LITRE_PLACES):.3f}"
+                    if c.regular_milk_quantity_litres is not None
+                    else None
+                ),
                 "current_price_per_litre": f"{eff_price:.2f}",
                 "morning_enabled": c.morning_enabled,
                 "evening_enabled": c.evening_enabled,
@@ -615,3 +679,97 @@ def set_route_customer_completion(
     )
     db.session.commit()
     return get_staff_daily_route(staff, target_date)
+
+
+def record_staff_route_delivery(
+    staff: StaffProfile,
+    *,
+    customer_id: uuid.UUID,
+    delivery_date: date | None,
+    session: str,
+    entry_type: str,
+    quantity_litres: Decimal | None,
+    quantity_ml: int | None,
+    notes: str | None,
+    actor_user_id: uuid.UUID,
+) -> dict:
+    target_date = delivery_date or business_today()
+    customer = db.session.get(Customer, customer_id)
+    if customer is None or customer.is_deleted:
+        raise LookupError("Customer not found.")
+
+    if not staff_has_customer_access(staff, customer.id):
+        raise PermissionError(
+            "You can only record deliveries for customers assigned to your account."
+        )
+
+    if entry_type == "REGULAR":
+        reg_ml = regular_quantity_to_ml(customer.regular_milk_quantity_litres)
+        if reg_ml is None or reg_ml <= 0:
+            raise ValueError(
+                "Regular milk quantity is not configured for this customer. Please ask Admin to configure it."
+            )
+        resolved_status = "delivered"
+        resolved_ml = reg_ml
+    elif entry_type == "ADD":
+        if quantity_litres is not None:
+            resolved_ml = int(
+                (Decimal(quantity_litres) * Decimal(1000)).quantize(
+                    Decimal("1"), rounding=ROUND_HALF_UP
+                )
+            )
+        elif quantity_ml is not None:
+            resolved_ml = int(quantity_ml)
+        else:
+            raise ValueError("Enter a positive quantity in liters for ADD delivery.")
+        if resolved_ml <= 0:
+            raise ValueError("Delivery quantity must be greater than 0.")
+        resolved_status = "delivered"
+    elif entry_type == "NOT_TAKEN":
+        resolved_status = "not_taken"
+        resolved_ml = 0
+    else:
+        raise ValueError("Invalid entry_type. Must be REGULAR, ADD, or NOT_TAKEN.")
+
+    record = _create_consumption_row(
+        customer=customer,
+        delivery_date=target_date,
+        session=session,
+        status=resolved_status,
+        quantity_ml=resolved_ml,
+        actor_user_id=actor_user_id,
+        staff_profile=staff,
+        notes=notes,
+        entry_type=entry_type,
+    )
+    try:
+        db.session.flush()
+    except IntegrityError as exc:
+        db.session.rollback()
+        raise ValueError(
+            f"Duplicate entry: {session} delivery on {target_date.isoformat()} "
+            f"already recorded for '{customer.full_name}'."
+        ) from exc
+
+    record_audit_log(
+        action="delivery.recorded",
+        entity_type="daily_consumption",
+        entity_id=str(record.id),
+        actor_user_id=actor_user_id,
+        actor_role="staff",
+        after_state={
+            "customer_id": str(record.customer_id),
+            "delivery_date": record.delivery_date.isoformat(),
+            "session": record.session,
+            "entry_type": record.entry_type,
+            "status": record.status,
+            "quantity_ml": record.quantity_ml,
+            "price": f"{record.applicable_price_per_litre:.2f}",
+            "amount": f"{record.amount:.2f}" if record.amount is not None else None,
+        },
+    )
+    db.session.commit()
+    return {
+        "delivery": serialize_delivery(record),
+        "route": get_staff_daily_route(staff, target_date),
+    }

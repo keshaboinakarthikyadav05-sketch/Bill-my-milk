@@ -35,6 +35,23 @@ import {
 } from '../../types';
 import { formatINR, formatLitres, todayIST } from '../../utils/format';
 
+const STRICT_TEN_DIGIT_RE = /^[0-9]{10}$/;
+const POSITIVE_DECIMAL_RE = /^(?:[0-9]+(?:\.[0-9]{1,3})?|\.[0-9]{1,3})$/;
+
+function parsePositiveLitres(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed || !POSITIVE_DECIMAL_RE.test(trimmed)) return null;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num <= 0 || num > 100) return null;
+  return num;
+}
+
+function formatRegularQtyLabel(raw: string | null | undefined): string {
+  if (!raw) return '';
+  const n = Number(raw);
+  return Number.isFinite(n) ? `${Number(n.toFixed(3))} L` : `${raw} L`;
+}
+
 export const CustomersPage: React.FC = () => {
   const { showToast } = useToast();
   const [customers, setCustomers] = useState<Customer[]>([]);
@@ -51,6 +68,16 @@ export const CustomersPage: React.FC = () => {
 
   const [formModalOpen, setFormModalOpen] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
+  const [whatsappError, setWhatsappError] = useState<string | null>(null);
+  const [regularQtyError, setRegularQtyError] = useState<string | null>(null);
+
+  const [bulkQtyOpen, setBulkQtyOpen] = useState(false);
+  const [bulkQtyLoading, setBulkQtyLoading] = useState(false);
+  const [bulkQtySaving, setBulkQtySaving] = useState(false);
+  const [bulkQtyOnlyMissing, setBulkQtyOnlyMissing] = useState(true);
+  const [bulkQtyCustomers, setBulkQtyCustomers] = useState<Customer[]>([]);
+  const [bulkQtyDrafts, setBulkQtyDrafts] = useState<Record<string, string>>({});
+
   const [tempPasswordInfo, setTempPasswordInfo] = useState<{
     name: string;
     username: string;
@@ -89,6 +116,7 @@ export const CustomersPage: React.FC = () => {
     address: '',
     area: '',
     milk_type_id: '',
+    regular_milk_quantity_litres: '1.0',
     price_per_litre: '60.00',
     service_start_date: todayIST(),
     service_end_date: '',
@@ -165,6 +193,8 @@ export const CustomersPage: React.FC = () => {
 
   const openCreateModal = () => {
     setEditingCustomer(null);
+    setWhatsappError(null);
+    setRegularQtyError(null);
     const defaultMt = milkTypes[0];
     setForm({
       full_name: '',
@@ -174,6 +204,7 @@ export const CustomersPage: React.FC = () => {
       address: '',
       area: '',
       milk_type_id: defaultMt?.id || '',
+      regular_milk_quantity_litres: '',
       price_per_litre: defaultMt?.default_price_per_litre || '60.00',
       service_start_date: todayIST(),
       service_end_date: '',
@@ -188,6 +219,9 @@ export const CustomersPage: React.FC = () => {
 
   const openEditModal = (c: Customer) => {
     setEditingCustomer(c);
+    setWhatsappError(null);
+    setRegularQtyError(null);
+    const qtyNum = c.regular_milk_quantity_litres ? Number(c.regular_milk_quantity_litres) : null;
     setForm({
       full_name: c.full_name,
       whatsapp_number: c.whatsapp_number,
@@ -196,6 +230,8 @@ export const CustomersPage: React.FC = () => {
       address: c.address,
       area: c.area || '',
       milk_type_id: c.milk_type_id,
+      regular_milk_quantity_litres:
+        qtyNum !== null && Number.isFinite(qtyNum) ? String(Number(qtyNum.toFixed(3))) : '',
       price_per_litre: c.current_price_per_litre,
       service_start_date: c.service_start_date,
       service_end_date: c.service_end_date || '',
@@ -208,13 +244,125 @@ export const CustomersPage: React.FC = () => {
     setFormModalOpen(true);
   };
 
+  const handleWhatsappInputChange = (rawValue: string) => {
+    const digitsOnly = rawValue.replace(/\D/g, '').slice(0, 10);
+    setForm((prev) => ({ ...prev, whatsapp_number: digitsOnly }));
+    if (!digitsOnly) {
+      setWhatsappError('WhatsApp number is required.');
+    } else if (!STRICT_TEN_DIGIT_RE.test(digitsOnly)) {
+      setWhatsappError('WhatsApp number must contain exactly 10 digits (0-9 only).');
+    } else {
+      setWhatsappError(null);
+    }
+  };
+
+  const handleRegularQtyChange = (rawValue: string) => {
+    setForm((prev) => ({ ...prev, regular_milk_quantity_litres: rawValue }));
+    const trimmed = rawValue.trim();
+    if (!trimmed) {
+      setRegularQtyError('Regular daily milk quantity (Liters) is required.');
+    } else if (parsePositiveLitres(trimmed) === null) {
+      setRegularQtyError('Enter a valid positive number in liters (e.g., 0.5, 1.0, 1.5).');
+    } else {
+      setRegularQtyError(null);
+    }
+  };
+
+  const openBulkRegularQtyModal = async () => {
+    setBulkQtyOpen(true);
+    setBulkQtyLoading(true);
+    try {
+      const resp = await api.get('/customers?per_page=200&status=active');
+      const list: Customer[] = resp.data?.data ?? [];
+      setBulkQtyCustomers(list);
+      const initialDrafts: Record<string, string> = {};
+      for (const c of list) {
+        if (c.regular_milk_quantity_litres) {
+          const n = Number(c.regular_milk_quantity_litres);
+          initialDrafts[c.id] = Number.isFinite(n) ? String(Number(n.toFixed(3))) : '';
+        } else {
+          initialDrafts[c.id] = '';
+        }
+      }
+      setBulkQtyDrafts(initialDrafts);
+      const hasMissing = list.some((c) => !c.regular_milk_quantity_litres);
+      setBulkQtyOnlyMissing(hasMissing);
+    } catch (err) {
+      showToast(extractApiError(err, 'Failed to load customers for bulk update.'), 'error');
+      setBulkQtyOpen(false);
+    } finally {
+      setBulkQtyLoading(false);
+    }
+  };
+
+  const handleBulkSaveRegularQty = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const updates: Array<{ customer_id: string; regular_milk_quantity_litres: string }> = [];
+    for (const c of bulkQtyCustomers) {
+      const raw = (bulkQtyDrafts[c.id] ?? '').trim();
+      if (!raw) continue;
+      const existingNum = c.regular_milk_quantity_litres ? Number(c.regular_milk_quantity_litres) : null;
+      const parsed = parsePositiveLitres(raw);
+      if (parsed === null) {
+        showToast(
+          `Invalid regular quantity for ${c.full_name}. Enter a positive number in liters.`,
+          'error'
+        );
+        return;
+      }
+      if (existingNum === null || Math.abs(parsed - existingNum) > 0.0001) {
+        updates.push({
+          customer_id: c.id,
+          regular_milk_quantity_litres: parsed.toFixed(3),
+        });
+      }
+    }
+
+    if (updates.length === 0) {
+      showToast('Enter or modify at least one customer regular quantity before saving.', 'error');
+      return;
+    }
+
+    setBulkQtySaving(true);
+    try {
+      await api.patch('/customers/bulk-regular-quantity', { updates });
+      showToast(`Updated regular milk quantity for ${updates.length} customer(s).`);
+      setBulkQtyOpen(false);
+      loadCustomers();
+    } catch (err) {
+      showToast(extractApiError(err, 'Failed to bulk update regular quantities.'), 'error');
+    } finally {
+      setBulkQtySaving(false);
+    }
+  };
+
   const handleSaveCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
+
+    const whatsappUnchangedLegacy =
+      Boolean(editingCustomer) && form.whatsapp_number === editingCustomer?.whatsapp_number;
+    if (!whatsappUnchangedLegacy && !STRICT_TEN_DIGIT_RE.test(form.whatsapp_number)) {
+      const msg = 'WhatsApp number must contain exactly 10 digits (0-9 only, no +91 or spaces).';
+      setWhatsappError(msg);
+      showToast(msg, 'error');
+      return;
+    }
+
+    const regTrimmed = form.regular_milk_quantity_litres.trim();
+    const parsedReg = parsePositiveLitres(regTrimmed);
+    if (!editingCustomer || regTrimmed.length > 0) {
+      if (parsedReg === null) {
+        const msg = 'Regular daily milk quantity must be a valid positive number in liters (e.g., 0.5, 1.5).';
+        setRegularQtyError(msg);
+        showToast(msg, 'error');
+        return;
+      }
+    }
+
     try {
       if (editingCustomer) {
-        await api.patch(`/customers/${editingCustomer.id}`, {
+        const patchBody: Record<string, unknown> = {
           full_name: form.full_name,
-          whatsapp_number: form.whatsapp_number,
           email: form.email.trim() || null,
           alternate_phone: form.alternate_phone || null,
           address: form.address,
@@ -225,7 +373,14 @@ export const CustomersPage: React.FC = () => {
           morning_enabled: form.morning_enabled,
           evening_enabled: form.evening_enabled,
           whatsapp_opt_in: form.whatsapp_opt_in,
-        });
+        };
+        if (!whatsappUnchangedLegacy) {
+          patchBody.whatsapp_number = form.whatsapp_number;
+        }
+        if (parsedReg !== null) {
+          patchBody.regular_milk_quantity_litres = parsedReg.toFixed(3);
+        }
+        await api.patch(`/customers/${editingCustomer.id}`, patchBody);
         if (form.assigned_staff_id && form.assigned_staff_id !== editingCustomer.assigned_staff?.id) {
           await api.post('/assignments', {
             staff_id: form.assigned_staff_id,
@@ -237,6 +392,7 @@ export const CustomersPage: React.FC = () => {
       } else {
         const resp = await api.post('/customers', {
           ...form,
+          regular_milk_quantity_litres: parsedReg!.toFixed(3),
           email: form.email.trim() || null,
           alternate_phone: form.alternate_phone || null,
           area: form.area || null,
@@ -409,10 +565,21 @@ export const CustomersPage: React.FC = () => {
           <div className="font-medium text-slate-800">
             {c.milk_type?.name} • {formatINR(c.current_price_per_litre)}/L
           </div>
-          <div className="text-xs text-slate-500">
-            {[c.morning_enabled ? 'Morning' : null, c.evening_enabled ? 'Evening' : null]
-              .filter(Boolean)
-              .join(' + ')}
+          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs">
+            <span className="text-slate-500">
+              {[c.morning_enabled ? 'Morning' : null, c.evening_enabled ? 'Evening' : null]
+                .filter(Boolean)
+                .join(' + ')}
+            </span>
+            {c.regular_milk_quantity_litres ? (
+              <span className="inline-flex rounded-md bg-brand-50 px-1.5 py-0.5 font-semibold text-brand-800">
+                Regular: {formatRegularQtyLabel(c.regular_milk_quantity_litres)}
+              </span>
+            ) : (
+              <span className="inline-flex rounded-md bg-amber-50 px-1.5 py-0.5 font-semibold text-amber-800">
+                Regular quantity not configured
+              </span>
+            )}
           </div>
         </div>
       ),
@@ -517,13 +684,22 @@ export const CustomersPage: React.FC = () => {
             Manage milk subscriptions, schedules, effective-dated rates, and staff assignment.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={openCreateModal}
-          className="inline-flex items-center gap-2 rounded-xl bg-brand-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-brand-800"
-        >
-          <Plus className="h-4 w-4" /> Add Customer
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => void openBulkRegularQtyModal()}
+            className="inline-flex items-center gap-2 rounded-xl border border-brand-200 bg-brand-50 px-4 py-2.5 text-sm font-semibold text-brand-800 hover:bg-brand-100"
+          >
+            Bulk Set Regular Qty
+          </button>
+          <button
+            type="button"
+            onClick={openCreateModal}
+            className="inline-flex items-center gap-2 rounded-xl bg-brand-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-brand-800"
+          >
+            <Plus className="h-4 w-4" /> Add Customer
+          </button>
+        </div>
       </div>
 
       {/* Filters */}
@@ -607,7 +783,16 @@ export const CustomersPage: React.FC = () => {
               </div>
               <div className="flex items-center justify-between text-xs text-slate-600">
                 <span>
-                  {c.milk_type?.name} ({formatINR(c.current_price_per_litre)}/L)
+                  {c.milk_type?.name} ({formatINR(c.current_price_per_litre)}/L) •{' '}
+                  {c.regular_milk_quantity_litres ? (
+                    <strong className="text-brand-800">
+                      Reg: {formatRegularQtyLabel(c.regular_milk_quantity_litres)}
+                    </strong>
+                  ) : (
+                    <span className="font-semibold text-amber-700">
+                      Regular quantity not configured
+                    </span>
+                  )}
                 </span>
                 <span className="font-bold text-slate-900">
                   Bal: {formatINR(c.outstanding_balance ?? 0)}
@@ -652,15 +837,31 @@ export const CustomersPage: React.FC = () => {
             />
           </div>
           <div>
-            <label className="block text-xs font-semibold text-slate-700">
+            <label
+              htmlFor="customer-whatsapp-input"
+              className="block text-xs font-semibold text-slate-700"
+            >
               WhatsApp Number (Username) *
             </label>
             <input
+              id="customer-whatsapp-input"
               required
+              type="tel"
+              inputMode="numeric"
+              maxLength={10}
+              pattern="[0-9]{10}"
+              placeholder="10-digit WhatsApp number (0-9 only)"
               value={form.whatsapp_number}
-              onChange={(e) => setForm({ ...form, whatsapp_number: e.target.value })}
+              onChange={(e) => handleWhatsappInputChange(e.target.value)}
               className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
             />
+            {whatsappError ? (
+              <p className="mt-1 text-xs text-red-600">{whatsappError}</p>
+            ) : (
+              <p className="mt-1 text-[11px] text-slate-500">
+                Exactly 10 digits (0-9), without +91 or spaces.
+              </p>
+            )}
           </div>
           <div>
             <label className="block text-xs font-semibold text-slate-700">Alternate Phone</label>
@@ -720,6 +921,42 @@ export const CustomersPage: React.FC = () => {
                 </option>
               ))}
             </select>
+          </div>
+          <div>
+            <label
+              htmlFor="customer-regular-qty-input"
+              className="block text-xs font-semibold text-slate-700"
+            >
+              Regular Daily Milk Quantity (Liters) {editingCustomer ? '' : '*'}
+            </label>
+            <div className="relative mt-1">
+              <input
+                id="customer-regular-qty-input"
+                required={!editingCustomer}
+                type="number"
+                step="0.05"
+                min="0.05"
+                max="100"
+                placeholder="e.g., 1.5"
+                value={form.regular_milk_quantity_litres}
+                onChange={(e) => handleRegularQtyChange(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 pr-14 text-sm"
+              />
+              <span className="pointer-events-none absolute right-3 top-2 text-xs font-semibold text-slate-500">
+                Liters
+              </span>
+            </div>
+            {regularQtyError ? (
+              <p className="mt-1 text-xs text-red-600">{regularQtyError}</p>
+            ) : editingCustomer && !form.regular_milk_quantity_litres.trim() ? (
+              <p className="mt-1 text-xs font-medium text-amber-700">
+                Regular quantity not configured — enter daily liters (e.g., 0.5, 1.0, 1.5).
+              </p>
+            ) : (
+              <p className="mt-1 text-[11px] text-slate-500">
+                Supports decimals like 0.5, 0.75, 1.25, 1.5, 2.0 Liters.
+              </p>
+            )}
           </div>
           {!editingCustomer && (
             <div>
@@ -896,6 +1133,27 @@ export const CustomersPage: React.FC = () => {
       >
         {detailCustomer && (
           <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs">
+              <div>
+                <span className="text-slate-500">Milk Plan:</span>{' '}
+                <strong className="text-slate-900">
+                  {detailCustomer.milk_type?.name} ({formatINR(detailCustomer.current_price_per_litre)}/L)
+                </strong>
+              </div>
+              <div>
+                <span className="text-slate-500">Regular Daily Milk Quantity:</span>{' '}
+                {detailCustomer.regular_milk_quantity_litres ? (
+                  <strong className="text-brand-800">
+                    {formatRegularQtyLabel(detailCustomer.regular_milk_quantity_litres)}
+                  </strong>
+                ) : (
+                  <span className="font-semibold text-amber-700">
+                    Regular quantity not configured
+                  </span>
+                )}
+              </div>
+            </div>
+
             <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
               {(['deliveries', 'bills', 'payments', 'prices'] as const).map((tab) => (
                 <button
@@ -1050,6 +1308,102 @@ export const CustomersPage: React.FC = () => {
               </div>
             )}
           </div>
+        )}
+      </Modal>
+
+      {/* Bulk Set Regular Daily Milk Quantity Modal */}
+      <Modal
+        open={bulkQtyOpen}
+        onClose={() => !bulkQtySaving && setBulkQtyOpen(false)}
+        title="Bulk Set Regular Daily Milk Quantity (Liters)"
+        subtitle="Update regular daily milk quantities safely without affecting historical deliveries, bills, or payments."
+        maxWidthClass="max-w-3xl"
+      >
+        {bulkQtyLoading ? (
+          <LoadingSpinner label="Loading customers..." />
+        ) : (
+          <form onSubmit={(e) => void handleBulkSaveRegularQty(e)} className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 p-3 text-xs">
+              <span className="font-medium text-slate-700">
+                Missing configuration:{' '}
+                <strong className="text-amber-700">
+                  {bulkQtyCustomers.filter((c) => !c.regular_milk_quantity_litres).length}
+                </strong>{' '}
+                of {bulkQtyCustomers.length} active customers
+              </span>
+              <label className="flex items-center gap-2 font-semibold text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={bulkQtyOnlyMissing}
+                  onChange={(e) => setBulkQtyOnlyMissing(e.target.checked)}
+                />
+                Show unconfigured only
+              </label>
+            </div>
+
+            <div className="max-h-80 divide-y divide-slate-100 overflow-y-auto rounded-xl border border-slate-200">
+              {bulkQtyCustomers
+                .filter((c) => !bulkQtyOnlyMissing || !c.regular_milk_quantity_litres)
+                .map((c) => (
+                  <div
+                    key={c.id}
+                    className="flex flex-col gap-2 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between"
+                  >
+                    <div>
+                      <div className="text-sm font-semibold text-slate-900">
+                        {c.full_name}{' '}
+                        <span className="text-xs font-normal text-slate-500">
+                          ({c.customer_code})
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-500">
+                        {c.milk_type?.name} • {c.area || c.address}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        step="0.05"
+                        min="0.05"
+                        max="100"
+                        placeholder="e.g., 1.5"
+                        aria-label={`Regular liters for ${c.full_name}`}
+                        value={bulkQtyDrafts[c.id] ?? ''}
+                        onChange={(e) =>
+                          setBulkQtyDrafts((prev) => ({ ...prev, [c.id]: e.target.value }))
+                        }
+                        className="w-28 rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm"
+                      />
+                      <span className="text-xs font-semibold text-slate-600">Liters</span>
+                    </div>
+                  </div>
+                ))}
+              {bulkQtyCustomers.filter((c) => !bulkQtyOnlyMissing || !c.regular_milk_quantity_litres)
+                .length === 0 && (
+                <div className="p-6 text-center text-sm text-slate-500">
+                  All active customers already have regular quantities configured.
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2 border-t border-slate-200 pt-3">
+              <button
+                type="button"
+                disabled={bulkQtySaving}
+                onClick={() => setBulkQtyOpen(false)}
+                className="rounded-xl border border-slate-300 px-4 py-2 text-sm font-medium"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={bulkQtySaving}
+                className="rounded-xl bg-brand-700 px-5 py-2 text-sm font-semibold text-white hover:bg-brand-800 disabled:opacity-60"
+              >
+                {bulkQtySaving ? 'Saving...' : 'Save Regular Quantities'}
+              </button>
+            </div>
+          </form>
         )}
       </Modal>
 

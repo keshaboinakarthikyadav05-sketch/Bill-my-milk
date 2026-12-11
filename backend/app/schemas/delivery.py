@@ -6,6 +6,9 @@ class DeliveryEntrySchema(Schema):
     delivery_date = fields.Date(required=True)
     session = fields.String(required=True, validate=validate.OneOf(["morning", "evening"]))
     status = fields.String(required=True, validate=validate.OneOf(["delivered", "not_taken"]))
+    entry_type = fields.String(
+        required=False, allow_none=True, validate=validate.OneOf(["REGULAR", "ADD", "NOT_TAKEN"])
+    )
     quantity_ml = fields.Integer(required=True, validate=validate.Range(min=0, max=100000))
     notes = fields.String(required=False, allow_none=True, validate=validate.Length(max=255))
 
@@ -33,6 +36,11 @@ class BulkDeliverySchema(Schema):
                     "customer_id": fields.UUID(required=True),
                     "status": fields.String(
                         required=True, validate=validate.OneOf(["delivered", "not_taken"])
+                    ),
+                    "entry_type": fields.String(
+                        required=False,
+                        allow_none=True,
+                        validate=validate.OneOf(["REGULAR", "ADD", "NOT_TAKEN"]),
                     ),
                     "quantity_ml": fields.Integer(
                         required=True, validate=validate.Range(min=0, max=100000)

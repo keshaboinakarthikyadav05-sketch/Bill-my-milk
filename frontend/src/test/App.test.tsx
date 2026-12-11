@@ -7,6 +7,7 @@ import { DailyConsumptionTable } from '../components/history/DailyConsumptionTab
 import { PreviousDuesCard } from '../components/history/PreviousDuesCard';
 import { AuthProvider } from '../context/AuthContext';
 import { ToastProvider } from '../context/ToastContext';
+import { CustomersPage } from '../pages/admin/CustomersPage';
 import { ManagerDashboardPage } from '../pages/manager/ManagerDashboardPage';
 import { StaffDailyRoutePage } from '../pages/staff/StaffDailyRoutePage';
 import {
@@ -535,6 +536,9 @@ describe('StaffDailyRoutePage workflow (add between, reorder, remove safely, dai
       </MemoryRouter>
     );
 
+    const morningBtn = await screen.findByRole('button', { name: /MORNING/i });
+    await userEvent.click(morningBtn);
+
     expect(await screen.findByText('Customer A')).toBeInTheDocument();
     expect(screen.getByText('Customer B')).toBeInTheDocument();
     expect(screen.getByText('Customer C')).toBeInTheDocument();
@@ -892,5 +896,346 @@ describe('Advanced Login System & Google Auth', () => {
         portal: 'standard',
       });
     });
+  }, 15000);
+});
+
+describe('Regular Milk Quantity & Fast Staff Route Entry', () => {
+  beforeEach(() => {
+    clearSessionTokens();
+    vi.restoreAllMocks();
+  });
+
+  it('enforces mandatory regular quantity and 10-digit WhatsApp validation in Admin CustomersPage', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
+      if (url.startsWith('/milk-types')) {
+        return {
+          data: {
+            data: [
+              { id: 'mt-cow', code: 'cow', name: 'Cow Milk', default_price_per_litre: '60.00', is_active: true },
+            ],
+          },
+        } as never;
+      }
+      if (url.startsWith('/staff')) {
+        return { data: { data: [] } } as never;
+      }
+      if (url.startsWith('/customers')) {
+        return {
+          data: {
+            data: [
+              {
+                id: 'c-legacy',
+                user_id: 'u-legacy',
+                customer_code: 'CUST-0001',
+                username: '9811111111',
+                full_name: 'Legacy Customer',
+                whatsapp_number: '9811111111',
+                alternate_phone: null,
+                address: 'Old Street 1',
+                area: 'North',
+                milk_type_id: 'mt-cow',
+                milk_type: { id: 'mt-cow', code: 'cow', name: 'Cow Milk', default_price_per_litre: '60.00', is_active: true },
+                regular_milk_quantity_litres: null,
+                current_price_per_litre: '60.00',
+                service_start_date: '2026-01-01',
+                service_end_date: null,
+                morning_enabled: true,
+                evening_enabled: false,
+                is_active: true,
+                whatsapp_opt_in: true,
+                opening_balance: '0.00',
+                outstanding_balance: '0.00',
+                notes: null,
+                assigned_staff: null,
+                must_change_password: false,
+                created_at: null,
+              },
+            ],
+            meta: { page: 1, per_page: 15, total: 1, pages: 1, has_next: false, has_prev: false },
+          },
+        } as never;
+      }
+      throw new Error(`Unexpected GET ${url}`);
+    });
+
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValueOnce({
+      data: {
+        data: {
+          customer: {
+            id: 'c-new',
+            customer_code: 'CUST-0002',
+            username: '9876543210',
+            full_name: 'Meena Iyer',
+            regular_milk_quantity_litres: '1.500',
+          },
+          temporary_password: 'MEEN98',
+        },
+      },
+    } as never);
+
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <CustomersPage />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    expect((await screen.findAllByText('Legacy Customer')).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('Regular quantity not configured').length).toBeGreaterThanOrEqual(1);
+
+    await userEvent.click(screen.getByRole('button', { name: /Add Customer/i }));
+
+    await userEvent.type(screen.getByPlaceholderText('10-digit WhatsApp number (0-9 only)'), '+919876543210');
+    const waEl = screen.getByPlaceholderText('10-digit WhatsApp number (0-9 only)');
+    expect(waEl).toHaveValue('9198765432');
+
+    await userEvent.clear(waEl);
+    await userEvent.type(waEl, '98765abc10');
+    expect(waEl).toHaveValue('9876510');
+    expect(screen.getByText(/WhatsApp number must contain exactly 10 digits/i)).toBeInTheDocument();
+
+    await userEvent.clear(waEl);
+    await userEvent.type(waEl, '9876543210');
+    await userEvent.type(screen.getByPlaceholderText('e.g., 1.5'), '1.5');
+
+    // Fill Full Name and Address (required inputs before submit)
+    const nameLabel = screen.getByText('Full Name *');
+    const nameField = nameLabel.parentElement?.querySelector('input') as HTMLInputElement;
+    await userEvent.type(nameField, 'Meena Iyer');
+    const addrLabel = screen.getByText('Address *');
+    const addrField = addrLabel.parentElement?.querySelector('input') as HTMLInputElement;
+    await userEvent.type(addrField, '42 Temple Road');
+
+    await userEvent.click(screen.getByRole('button', { name: /Create Customer/i }));
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        '/customers',
+        expect.objectContaining({
+          whatsapp_number: '9876543210',
+          regular_milk_quantity_litres: '1.500',
+        })
+      );
+    });
+  }, 15000);
+
+  it('supports Morning/Evening route selection, mutually exclusive REGULAR/ADD/NOT TAKEN options, failed save draft retention, and double-click protection', async () => {
+    const buildStops = (morningSavedA: boolean, eveningSavedA = false) => ({
+      staff_id: 'staff-1',
+      staff_name: 'Ravi',
+      assigned_area: 'Sector 1',
+      can_record_payments: false,
+      route_date: '2026-12-11',
+      run: { id: null, status: 'not_started', started_at: null, completed_at: null },
+      summary: { total_stops: 2, completed_stops: 0, pending_stops: 2, completion_percentage: 0 },
+      session_summary: {
+        morning: {
+          session: 'morning',
+          total_customers: 2,
+          saved_count: morningSavedA ? 1 : 0,
+          delivered_count: morningSavedA ? 1 : 0,
+          not_taken_count: 0,
+          pending_count: morningSavedA ? 1 : 2,
+          total_ml: morningSavedA ? 1500 : 0,
+          total_litres: morningSavedA ? '1.500' : '0.000',
+          progress_percentage: morningSavedA ? 50 : 0,
+        },
+        evening: {
+          session: 'evening',
+          total_customers: 2,
+          saved_count: eveningSavedA ? 1 : 0,
+          delivered_count: 0,
+          not_taken_count: eveningSavedA ? 1 : 0,
+          pending_count: eveningSavedA ? 1 : 2,
+          total_ml: 0,
+          total_litres: '0.000',
+          progress_percentage: eveningSavedA ? 50 : 0,
+        },
+      },
+      items: [
+        {
+          id: 'item-1',
+          position: 1,
+          sequence_number: 1,
+          notes: null,
+          is_completed: false,
+          completed_at: null,
+          completion_notes: null,
+          customer: {
+            id: 'cust-1',
+            customer_code: 'CUST-0001',
+            full_name: 'Sita Devi',
+            whatsapp_number: '9876500001',
+            alternate_phone: null,
+            address: '10 Main Road',
+            area: 'Sector 1',
+            milk_type: { id: 'mt-1', name: 'Cow Milk', code: 'cow' },
+            regular_milk_quantity_litres: '1.500',
+            regular_milk_quantity_ml: 1500,
+            current_price_per_litre: '60.00',
+            morning_enabled: true,
+            evening_enabled: true,
+            is_active: true,
+            in_service_today: true,
+            outstanding_balance: '0.00',
+          },
+          today_deliveries: {
+            morning: morningSavedA
+              ? {
+                  id: 'd1',
+                  status: 'delivered',
+                  entry_type: 'REGULAR',
+                  quantity_ml: 1500,
+                  quantity_litres: '1.500',
+                  amount: '90.00',
+                }
+              : null,
+            evening: eveningSavedA
+              ? {
+                  id: 'd2',
+                  status: 'not_taken',
+                  entry_type: 'NOT_TAKEN',
+                  quantity_ml: 0,
+                  quantity_litres: '0.000',
+                  amount: '0.00',
+                }
+              : null,
+          },
+        },
+        {
+          id: 'item-2',
+          position: 2,
+          sequence_number: 2,
+          notes: null,
+          is_completed: false,
+          completed_at: null,
+          completion_notes: null,
+          customer: {
+            id: 'cust-2',
+            customer_code: 'CUST-0002',
+            full_name: 'Ramesh Rao',
+            whatsapp_number: '9876500002',
+            alternate_phone: null,
+            address: '12 Main Road',
+            area: 'Sector 1',
+            milk_type: { id: 'mt-1', name: 'Cow Milk', code: 'cow' },
+            regular_milk_quantity_litres: null,
+            regular_milk_quantity_ml: null,
+            current_price_per_litre: '60.00',
+            morning_enabled: true,
+            evening_enabled: true,
+            is_active: true,
+            in_service_today: true,
+            outstanding_balance: '0.00',
+          },
+          today_deliveries: { morning: null, evening: null },
+        },
+      ],
+    });
+
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: { data: buildStops(false) },
+    } as never);
+
+    let postCalls = 0;
+    const postSpy = vi.spyOn(api, 'post').mockImplementation(async (url: string, body?: unknown) => {
+      if (url === '/staff-portal/route/deliveries') {
+        postCalls += 1;
+        if (postCalls === 1) {
+          throw new Error('Temporary network glitch');
+        }
+        const payload = body as { session: string };
+        if (payload.session === 'morning') {
+          return { data: { data: { route: buildStops(true, false) } } } as never;
+        }
+        return { data: { data: { route: buildStops(true, true) } } } as never;
+      }
+      throw new Error(`Unexpected POST ${url}`);
+    });
+
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <StaffDailyRoutePage />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    // Must show MORNING and EVENING selector before showing route cards
+    expect(await screen.findByText(/Choose Morning or Evening above/i)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: /MORNING/i }));
+
+    expect(await screen.findByText('Sita Devi')).toBeInTheDocument();
+    expect(screen.getByText('Regular: 1.5 L')).toBeInTheDocument();
+    expect(screen.getByText('Ramesh Rao')).toBeInTheDocument();
+    expect(screen.getByText('Regular quantity not configured')).toBeInTheDocument();
+
+    // Unconfigured customer has REGULAR button disabled
+    const rameshGroup = screen.getByRole('radiogroup', { name: 'Delivery option for Ramesh Rao' });
+    const rameshRegularBtn = rameshGroup.querySelectorAll('button')[0];
+    expect(rameshRegularBtn).toBeDisabled();
+
+    // Mutually exclusive selection on Sita Devi: REGULAR -> ADD -> preset 750 ml -> custom 1.25 L
+    const sitaGroup = screen.getByRole('radiogroup', { name: 'Delivery option for Sita Devi' });
+    const [sitaReg, sitaAdd, sitaNotTaken] = Array.from(sitaGroup.querySelectorAll('button'));
+
+    await userEvent.click(sitaReg);
+    expect(sitaReg).toHaveAttribute('aria-checked', 'true');
+    expect(sitaAdd).toHaveAttribute('aria-checked', 'false');
+
+    await userEvent.click(sitaAdd);
+    expect(sitaReg).toHaveAttribute('aria-checked', 'false');
+    expect(sitaAdd).toHaveAttribute('aria-checked', 'true');
+    expect(sitaNotTaken).toHaveAttribute('aria-checked', 'false');
+
+    await userEvent.click(screen.getByRole('button', { name: '750 ml' }));
+    expect(screen.getByText('Selected: 0.75 L')).toBeInTheDocument();
+
+    const customInput = screen.getByLabelText('Enter Custom Quantity (Liters)');
+    await userEvent.clear(customInput);
+    await userEvent.type(customInput, '1.25');
+    expect(screen.getByText('Selected: 1.25 L')).toBeInTheDocument();
+
+    // First SAVE fails -> custom quantity 1.25 stays preserved so staff can retry!
+    const saveSitaBtn = screen.getByRole('button', { name: 'Save delivery for Sita Devi' });
+    await userEvent.click(saveSitaBtn);
+    await waitFor(() => expect(postCalls).toBe(1));
+    expect(screen.getByLabelText('Enter Custom Quantity (Liters)')).toHaveValue('1.25');
+
+    // Retry SAVE succeeds -> card updates to Saved
+    await userEvent.click(saveSitaBtn);
+    await waitFor(() =>
+      expect(postSpy).toHaveBeenCalledWith(
+        '/staff-portal/route/deliveries',
+        expect.objectContaining({
+          customer_id: 'cust-1',
+          session: 'morning',
+          entry_type: 'ADD',
+          quantity_litres: '1.250',
+        })
+      )
+    );
+    expect(await screen.findByText(/Morning Entry Saved/i)).toBeInTheDocument();
+
+    // Switch to EVENING -> independent session allows NOT TAKEN for Sita Devi
+    await userEvent.click(screen.getByRole('button', { name: /EVENING/i }));
+    const sitaEvGroup = await screen.findByRole('radiogroup', {
+      name: 'Delivery option for Sita Devi',
+    });
+    const [, , sitaEvNotTaken] = Array.from(sitaEvGroup.querySelectorAll('button'));
+    await userEvent.click(sitaEvNotTaken);
+    await userEvent.click(screen.getByRole('button', { name: 'Save delivery for Sita Devi' }));
+    await waitFor(() =>
+      expect(postSpy).toHaveBeenCalledWith(
+        '/staff-portal/route/deliveries',
+        expect.objectContaining({
+          customer_id: 'cust-1',
+          session: 'evening',
+          entry_type: 'NOT_TAKEN',
+        })
+      )
+    );
+    expect(await screen.findByText(/Evening Entry Not Taken/i)).toBeInTheDocument();
   }, 15000);
 });

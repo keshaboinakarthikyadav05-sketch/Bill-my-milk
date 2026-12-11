@@ -9,6 +9,7 @@ from app.permissions.decorators import get_current_staff_profile, role_required,
 from app.schemas import validate_payload
 from app.schemas.auth import AdminResetPasswordSchema
 from app.schemas.customer import (
+    CustomerBulkRegularQtySchema,
     CustomerCreateSchema,
     CustomerDeleteSchema,
     CustomerRestoreSchema,
@@ -16,6 +17,7 @@ from app.schemas.customer import (
 )
 from app.services.billing_service import serialize_bill
 from app.services.customer_service import (
+    bulk_update_regular_quantities,
     create_customer,
     get_customer_deletion_summary,
     reset_customer_password,
@@ -168,6 +170,26 @@ def get_customer_route(customer_id: str):
 
     return success_response(
         data=serialize_customer(customer, include_balance=(user.role == "admin"))
+    )
+
+
+@customers_bp.patch("/bulk-regular-quantity")
+@role_required("admin")
+def bulk_update_regular_quantity_route():
+    data = validate_payload(
+        CustomerBulkRegularQtySchema, request.get_json(silent=True)
+    )
+    try:
+        updated = bulk_update_regular_quantities(data["updates"], g.current_user.id)
+    except ValueError as exc:
+        db.session.rollback()
+        return error_response(str(exc), 422, "VALIDATION_ERROR")
+    return success_response(
+        data={
+            "updated_count": len(updated),
+            "customers": serialize_customers_bulk(updated, include_balance=False),
+        },
+        message=f"Updated regular daily milk quantity for {len(updated)} customer(s).",
     )
 
 

@@ -14,6 +14,7 @@ from app.schemas.staff import (
     StaffCreateSchema,
     StaffRouteAddItemSchema,
     StaffRouteCompletionSchema,
+    StaffRouteDeliverySchema,
     StaffRouteReorderSchema,
     StaffRouteStartSchema,
     StaffUpdateSchema,
@@ -24,6 +25,7 @@ from app.services.staff_route_service import (
     add_customer_to_staff_route,
     get_available_route_customers,
     get_staff_daily_route,
+    record_staff_route_delivery,
     remove_customer_from_staff_route,
     reorder_staff_route,
     set_route_customer_completion,
@@ -523,4 +525,57 @@ def toggle_my_route_completion():
         message=(
             "Stop marked as completed." if data["is_completed"] else "Stop marked as pending."
         ),
+    )
+
+
+@staff_portal_bp.post("/route/deliveries")
+@role_required("staff")
+def save_my_route_delivery():
+    staff_profile, err = _require_own_staff_profile()
+    if err is not None:
+        return err
+
+    raw = request.get_json(silent=True)
+    if isinstance(raw, dict) and raw.get("staff_id") and str(raw.get("staff_id")) != str(staff_profile.id):
+        return error_response(
+            "You can only record deliveries for your own daily route.", 403, "FORBIDDEN"
+        )
+
+    data = validate_payload(StaffRouteDeliverySchema, raw)
+    try:
+        result = record_staff_route_delivery(
+            staff_profile,
+            customer_id=data["customer_id"],
+            delivery_date=data.get("delivery_date"),
+            session=data["session"],
+            entry_type=data["entry_type"],
+            quantity_litres=data.get("quantity_litres"),
+            quantity_ml=data.get("quantity_ml"),
+            notes=data.get("notes"),
+            actor_user_id=g.current_user.id,
+        )
+    except LookupError as exc:
+        db.session.rollback()
+        return error_response(str(exc), 404, "NOT_FOUND")
+    except PermissionError as exc:
+        db.session.rollback()
+        return error_response(str(exc), 403, "FORBIDDEN")
+    except ValueError as exc:
+        db.session.rollback()
+        msg = str(exc)
+        if "Duplicate" in msg:
+            code = "DUPLICATE_DELIVERY"
+            status = 409
+        elif "not configured" in msg.lower():
+            code = "REGULAR_QUANTITY_NOT_CONFIGURED"
+            status = 422
+        else:
+            code = "VALIDATION_ERROR"
+            status = 422
+        return error_response(msg, status, code)
+
+    return success_response(
+        data=result,
+        message="Saved",
+        status_code=201,
     )

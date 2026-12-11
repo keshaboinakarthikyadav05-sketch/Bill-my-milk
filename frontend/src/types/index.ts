@@ -63,6 +63,8 @@ export interface Customer {
   area: string | null;
   milk_type_id: string;
   milk_type: MilkType | null;
+  regular_milk_quantity_litres?: string | null;
+  regular_milk_quantity_ml?: number | null;
   current_price_per_litre: string;
   service_start_date: string;
   service_end_date: string | null;
@@ -141,9 +143,11 @@ export interface DeliveryRecord {
   delivery_date: string;
   session: 'morning' | 'evening';
   status: 'delivered' | 'not_taken';
+  entry_type?: 'REGULAR' | 'ADD' | 'NOT_TAKEN';
   quantity_ml: number;
   quantity_litres: string;
   applicable_price_per_litre: string;
+  amount?: string;
   charge: string;
   notes: string | null;
   is_corrected: boolean;
@@ -448,11 +452,26 @@ export interface StaffDailyRouteSummary {
   completion_percentage: number;
 }
 
+export interface StaffDailyRouteSessionSummary {
+  session: 'morning' | 'evening';
+  total_customers: number;
+  saved_count: number;
+  delivered_count: number;
+  not_taken_count: number;
+  pending_count: number;
+  total_ml: number;
+  total_litres: string;
+  progress_percentage: number;
+}
+
 export interface StaffDailyRouteStopDelivery {
   id: string;
   status: 'delivered' | 'not_taken';
+  entry_type?: 'REGULAR' | 'ADD' | 'NOT_TAKEN';
   quantity_ml: number;
   quantity_litres: string;
+  applicable_price_per_litre?: string;
+  amount?: string;
 }
 
 export interface StaffDailyRouteStopCustomer {
@@ -464,6 +483,8 @@ export interface StaffDailyRouteStopCustomer {
   address: string;
   area: string | null;
   milk_type: RouteMilkTypeSummary | null;
+  regular_milk_quantity_litres?: string | null;
+  regular_milk_quantity_ml?: number | null;
   current_price_per_litre: string;
   morning_enabled: boolean;
   evening_enabled: boolean;
@@ -495,6 +516,10 @@ export interface StaffDailyRouteResponse {
   route_date: string;
   run: StaffDailyRouteRun;
   summary: StaffDailyRouteSummary;
+  session_summary?: {
+    morning: StaffDailyRouteSessionSummary;
+    evening: StaffDailyRouteSessionSummary;
+  };
   items: StaffDailyRouteStop[];
 }
 
@@ -506,6 +531,7 @@ export interface StaffDailyRouteAvailableCustomer {
   address: string;
   area: string | null;
   milk_type: RouteMilkTypeSummary | null;
+  regular_milk_quantity_litres?: string | null;
   current_price_per_litre: string;
   morning_enabled: boolean;
   evening_enabled: boolean;
