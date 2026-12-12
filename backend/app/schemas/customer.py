@@ -117,13 +117,28 @@ class CustomerUpdateSchema(Schema):
 
 
 class CustomerBulkRegularQtyItemSchema(Schema):
-    customer_id = fields.UUID(required=True)
-    regular_milk_quantity_litres = fields.Decimal(
+    customer_id = fields.UUID(
         required=True,
+        error_messages={
+            "required": "customer_id is required.",
+            "null": "customer_id cannot be empty.",
+            "invalid": "Invalid customer_id UUID.",
+        },
+    )
+    regular_milk_quantity_litres = fields.Decimal(
+        required=False,
         allow_none=False,
         places=3,
         error_messages={
-            "required": "Regular daily milk quantity (Liters) is required.",
+            "null": "Regular daily milk quantity (Liters) cannot be empty.",
+            "invalid": "Regular daily milk quantity must be a valid positive number.",
+        },
+    )
+    regular_quantity = fields.Decimal(
+        required=False,
+        allow_none=False,
+        places=3,
+        error_messages={
             "null": "Regular daily milk quantity (Liters) cannot be empty.",
             "invalid": "Regular daily milk quantity must be a valid positive number.",
         },
@@ -132,6 +147,33 @@ class CustomerBulkRegularQtyItemSchema(Schema):
     @validates("regular_milk_quantity_litres")
     def validate_regular_qty(self, value: Decimal):
         _validate_positive_regular_qty(value)
+
+    @validates("regular_quantity")
+    def validate_regular_qty_alias(self, value: Decimal):
+        _validate_positive_regular_qty(value)
+
+    @validates_schema
+    def normalize_quantity_field(self, data, **kwargs):
+        primary = data.get("regular_milk_quantity_litres")
+        alias = data.get("regular_quantity")
+        if primary is None and alias is None:
+            raise ValidationError(
+                {
+                    "regular_milk_quantity_litres": [
+                        "Regular daily milk quantity (Liters) is required."
+                    ]
+                }
+            )
+        if primary is not None and alias is not None and primary != alias:
+            raise ValidationError(
+                {
+                    "regular_milk_quantity_litres": [
+                        "Conflicting quantity values provided in request."
+                    ]
+                }
+            )
+        if primary is None and alias is not None:
+            data["regular_milk_quantity_litres"] = alias
 
 
 class CustomerBulkRegularQtySchema(Schema):

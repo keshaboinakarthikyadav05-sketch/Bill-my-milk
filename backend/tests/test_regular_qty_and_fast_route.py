@@ -392,3 +392,123 @@ def test_staff_route_fast_morning_evening_entries_and_progress_isolation(
         },
     )
     assert unauth.status_code == 403
+
+
+def test_bulk_regular_quantity_all_scenarios_and_atomic_rollback(
+    app, client, make_staff, make_customer
+):
+    admin_headers, _ = login_and_get_headers(client, "test_admin", "AdminPass123!")
+    staff, staff_pw = make_staff(full_name="Bulk Tester", username="bulk_tester", phone="9477777771")
+
+    customers = []
+    for idx in range(5):
+        cust, _ = make_customer(
+            full_name=f"Bulk Customer {idx + 1}",
+            whatsapp_number=f"947777780{idx + 1}",
+            assigned_staff_id=staff.id,
+            morning_enabled=True,
+        )
+        customers.append(cust)
+
+    c1, c2, c3, c4, c5 = customers
+
+    # TEST 1: Single unconfigured customer -> 1.5 L
+    r1 = client.patch(
+        "/api/v1/customers/bulk-regular-quantity",
+        headers=admin_headers,
+        json={"updates": [{"customer_id": str(c1.id), "regular_milk_quantity_litres": "1.500"}]},
+    )
+    assert r1.status_code == 200, r1.get_json()
+    assert r1.get_json()["data"]["updated_count"] == 1
+
+    # TEST 2 & 3: Multiple customers (0.5, 0.75, 1.0, 1.25, 2.5) + update c1 from 1.5 -> 2.0 + alias regular_quantity
+    r2 = client.patch(
+        "/api/v1/customers/bulk-regular-quantity",
+        headers=admin_headers,
+        json={
+            "updates": [
+                {"customer_id": str(c1.id), "regular_milk_quantity_litres": "0.5"},
+                {"customer_id": str(c2.id), "regular_milk_quantity_litres": "0.75"},
+                {"customer_id": str(c3.id), "regular_milk_quantity_litres": "1.0"},
+                {"customer_id": str(c4.id), "regular_milk_quantity_litres": "1.25"},
+                {"customer_id": str(c5.id), "regular_quantity": 2.5},
+            ]
+        },
+    )
+    assert r2.status_code == 200, r2.get_json()
+    assert r2.get_json()["data"]["updated_count"] == 5
+
+    # Update c1 from 0.5 -> 2.0 without creating duplicates
+    r3 = client.patch(
+        "/api/v1/customers/bulk-regular-quantity",
+        headers=admin_headers,
+        json={"updates": [{"customer_id": str(c1.id), "regular_milk_quantity_litres": "2.0"}]},
+    )
+    assert r3.status_code == 200
+    with app.app_context():
+        assert db.session.scalar(sa.select(sa.func.count(Customer.id))) == 5
+        assert db.session.get(Customer, c1.id).regular_milk_quantity_litres == Decimal("2.000")
+        assert db.session.get(Customer, c2.id).regular_milk_quantity_litres == Decimal("0.750")
+        assert db.session.get(Customer, c3.id).regular_milk_quantity_litres == Decimal("1.000")
+        assert db.session.get(Customer, c4.id).regular_milk_quantity_litres == Decimal("1.250")
+        assert db.session.get(Customer, c5.id).regular_milk_quantity_litres == Decimal("2.500")
+
+    # TEST 6 & 7: Staff route sees updated regular quantity and uses REGULAR automatically
+    staff_headers, _ = login_and_get_headers(client, "bulk_tester", staff_pw)
+    client.post("/api/v1/staff-portal/route/items", headers=staff_headers, json={"customer_id": str(c4.id)})
+    del_resp = client.post(
+        "/api/v1/staff-portal/route/deliveries",
+        headers=staff_headers,
+        json={"customer_id": str(c4.id), "delivery_date": "2026-03-11", "session": "morning", "entry_type": "REGULAR"},
+    )
+    assert del_resp.status_code == 201
+    assert del_resp.get_json()["data"]["delivery"]["quantity_ml"] == 1250
+
+    # TEST 9: Invalid customer IDs (business code CUST-0001, user_id instead of customer_id, random UUID, inactive customer)
+    # Must atomically roll back c1 update if batch has one invalid item!
+    for bad_id in ["CUST-0001", "not-a-uuid", str(c1.user_id), "00000000-0000-0000-0000-000000000000"]:
+        bad_resp = client.patch(
+            "/api/v1/customers/bulk-regular-quantity",
+            headers=admin_headers,
+            json={
+                "updates": [
+                    {"customer_id": str(c1.id), "regular_milk_quantity_litres": "9.0"},
+                    {"customer_id": bad_id, "regular_milk_quantity_litres": "1.5"},
+                ]
+            },
+        )
+        assert bad_resp.status_code == 422, (bad_id, bad_resp.get_json())
+    with app.app_context():
+        # Verify c1 stayed 2.000 (atomic rollback prevented partial update!)
+        assert db.session.get(Customer, c1.id).regular_milk_quantity_litres == Decimal("2.000")
+
+    # Inactive customer rejected atomically too
+    client.post(f"/api/v1/customers/{c2.id}/deactivate", headers=admin_headers)
+    inact_resp = client.patch(
+        "/api/v1/customers/bulk-regular-quantity",
+        headers=admin_headers,
+        json={
+            "updates": [
+                {"customer_id": str(c1.id), "regular_milk_quantity_litres": "8.0"},
+                {"customer_id": str(c2.id), "regular_milk_quantity_litres": "1.0"},
+            ]
+        },
+    )
+    assert inact_resp.status_code == 422
+    with app.app_context():
+        assert db.session.get(Customer, c1.id).regular_milk_quantity_litres == Decimal("2.000")
+
+    # TEST 10: Duplicate customer_id in same batch rejected
+    dup_resp = client.patch(
+        "/api/v1/customers/bulk-regular-quantity",
+        headers=admin_headers,
+        json={
+            "updates": [
+                {"customer_id": str(c1.id), "regular_milk_quantity_litres": "3.0"},
+                {"customer_id": str(c1.id), "regular_milk_quantity_litres": "4.0"},
+            ]
+        },
+    )
+    assert dup_resp.status_code == 422
+    with app.app_context():
+        assert db.session.get(Customer, c1.id).regular_milk_quantity_litres == Decimal("2.000")

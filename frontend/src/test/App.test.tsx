@@ -1238,4 +1238,141 @@ describe('Regular Milk Quantity & Fast Staff Route Entry', () => {
     );
     expect(await screen.findByText(/Evening Entry Not Taken/i)).toBeInTheDocument();
   }, 15000);
+
+  it('Bulk Set Regular Qty modal loads paginated customers, searches, preserves drafts on error, and saves by Customer UUID', async () => {
+    const cust1 = {
+      id: '11111111-1111-1111-1111-111111111111',
+      user_id: '99999999-9999-9999-9999-999999999991',
+      customer_code: 'CUST-0001',
+      username: '9811111111',
+      full_name: 'Asha Devi',
+      whatsapp_number: '9811111111',
+      alternate_phone: null,
+      address: '10 Temple Lane',
+      area: 'East',
+      milk_type_id: 'mt-cow',
+      milk_type: { id: 'mt-cow', code: 'cow', name: 'Cow Milk', default_price_per_litre: '60.00', is_active: true },
+      regular_milk_quantity_litres: null,
+      current_price_per_litre: '60.00',
+      service_start_date: '2026-01-01',
+      service_end_date: null,
+      morning_enabled: true,
+      evening_enabled: false,
+      is_active: true,
+      whatsapp_opt_in: true,
+      opening_balance: '0.00',
+      outstanding_balance: '0.00',
+      notes: null,
+      assigned_staff: null,
+      must_change_password: false,
+      created_at: null,
+    };
+    const cust2 = {
+      ...cust1,
+      id: '22222222-2222-2222-2222-222222222222',
+      user_id: '99999999-9999-9999-9999-999999999992',
+      customer_code: 'CUST-0002',
+      username: '9822222222',
+      full_name: 'Vikram Singh',
+      whatsapp_number: '9822222222',
+    };
+
+    vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
+      if (url.startsWith('/milk-types')) {
+        return { data: { data: [cust1.milk_type] } } as never;
+      }
+      if (url.startsWith('/staff')) {
+        return { data: { data: [] } } as never;
+      }
+      if (url.includes('per_page=100&page=1')) {
+        return {
+          data: {
+            data: [cust1],
+            meta: { page: 1, per_page: 100, total: 2, pages: 2, has_next: true, has_prev: false },
+          },
+        } as never;
+      }
+      if (url.includes('per_page=100&page=2')) {
+        return {
+          data: {
+            data: [cust2],
+            meta: { page: 2, per_page: 100, total: 2, pages: 2, has_next: false, has_prev: true },
+          },
+        } as never;
+      }
+      return {
+        data: {
+          data: [cust1, cust2],
+          meta: { page: 1, per_page: 15, total: 2, pages: 1, has_next: false, has_prev: false },
+        },
+      } as never;
+    });
+
+    const patchSpy = vi
+      .spyOn(api, 'patch')
+      .mockRejectedValueOnce({
+        isAxiosError: true,
+        response: {
+          status: 422,
+          data: { success: false, code: 'INVALID_UUID', error: 'Invalid customer ID.' },
+        },
+      })
+      .mockResolvedValueOnce({
+        data: { success: true, data: { updated_count: 2, customers: [] } },
+      } as never);
+
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <CustomersPage />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    expect((await screen.findAllByText('Asha Devi')).length).toBeGreaterThanOrEqual(1);
+    await userEvent.click(screen.getByRole('button', { name: /Bulk Set Regular Qty/i }));
+
+    const ashaInput = await screen.findByLabelText('Regular liters for Asha Devi');
+    const vikramInput = screen.getByLabelText('Regular liters for Vikram Singh');
+    await userEvent.type(ashaInput, '1.5');
+    await userEvent.type(vikramInput, '0.75');
+
+    // First Save simulates stale backend returning 422 INVALID_UUID -> modal stays open, drafts preserved, clear banner shown
+    await userEvent.click(screen.getByRole('button', { name: /Save Regular Quantities/i }));
+    expect(
+      (
+        await screen.findAllByText(
+          /backend server on Render has not deployed the bulk regular quantity endpoint yet/i
+        )
+      ).length
+    ).toBeGreaterThanOrEqual(1);
+    expect(screen.getByLabelText('Regular liters for Asha Devi')).toHaveValue(1.5);
+    expect(screen.getByLabelText('Regular liters for Vikram Singh')).toHaveValue(0.75);
+
+    // Search filters inside modal cleanly while preserving drafts
+    const searchModalInput = screen.getByPlaceholderText(
+      'Search customer by name, code, WhatsApp, or address...'
+    );
+    await userEvent.type(searchModalInput, 'Vikram');
+    expect(screen.queryByLabelText('Regular liters for Asha Devi')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Regular liters for Vikram Singh')).toHaveValue(0.75);
+    await userEvent.clear(searchModalInput);
+
+    // Retry Save succeeds using exact Customer.id UUIDs (NOT user_id or CUST-0001)
+    await userEvent.click(screen.getByRole('button', { name: /Save Regular Quantities/i }));
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenLastCalledWith('/customers/bulk-regular-quantity', {
+        updates: [
+          {
+            customer_id: '11111111-1111-1111-1111-111111111111',
+            regular_milk_quantity_litres: '1.500',
+          },
+          {
+            customer_id: '22222222-2222-2222-2222-222222222222',
+            regular_milk_quantity_litres: '0.750',
+          },
+        ],
+      });
+    });
+  }, 15000);
 });

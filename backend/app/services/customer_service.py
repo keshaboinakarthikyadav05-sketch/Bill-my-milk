@@ -817,6 +817,10 @@ def bulk_update_regular_quantities(
         cust = customers_map.get(cid)
         if cust is None or cust.is_deleted:
             raise ValueError(f"Customer {cid} not found or is archived.")
+        if not cust.is_active:
+            raise ValueError(
+                f"Customer '{cust.full_name}' ({cust.customer_code}) is inactive and cannot be bulk-updated."
+            )
         reg_qty = normalize_regular_milk_quantity(item["regular_milk_quantity_litres"])
         if reg_qty is None:
             raise ValueError(

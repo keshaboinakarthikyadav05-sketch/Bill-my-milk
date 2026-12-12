@@ -75,6 +75,8 @@ export const CustomersPage: React.FC = () => {
   const [bulkQtyLoading, setBulkQtyLoading] = useState(false);
   const [bulkQtySaving, setBulkQtySaving] = useState(false);
   const [bulkQtyOnlyMissing, setBulkQtyOnlyMissing] = useState(true);
+  const [bulkQtySearch, setBulkQtySearch] = useState('');
+  const [bulkQtyError, setBulkQtyError] = useState<string | null>(null);
   const [bulkQtyCustomers, setBulkQtyCustomers] = useState<Customer[]>([]);
   const [bulkQtyDrafts, setBulkQtyDrafts] = useState<Record<string, string>>({});
 
@@ -271,12 +273,24 @@ export const CustomersPage: React.FC = () => {
   const openBulkRegularQtyModal = async () => {
     setBulkQtyOpen(true);
     setBulkQtyLoading(true);
+    setBulkQtySearch('');
+    setBulkQtyError(null);
     try {
-      const resp = await api.get('/customers?per_page=200&status=active');
-      const list: Customer[] = resp.data?.data ?? [];
-      setBulkQtyCustomers(list);
+      const allActive: Customer[] = [];
+      let currentPage = 1;
+      let hasNext = true;
+      while (hasNext && currentPage <= 25) {
+        const resp = await api.get(`/customers?per_page=100&page=${currentPage}&status=active`);
+        const pageItems: Customer[] = resp.data?.data ?? [];
+        const pageMeta: PaginationMeta | undefined = resp.data?.meta;
+        allActive.push(...pageItems);
+        hasNext = Boolean(pageMeta?.has_next);
+        currentPage += 1;
+      }
+
+      setBulkQtyCustomers(allActive);
       const initialDrafts: Record<string, string> = {};
-      for (const c of list) {
+      for (const c of allActive) {
         if (c.regular_milk_quantity_litres) {
           const n = Number(c.regular_milk_quantity_litres);
           initialDrafts[c.id] = Number.isFinite(n) ? String(Number(n.toFixed(3))) : '';
@@ -285,7 +299,7 @@ export const CustomersPage: React.FC = () => {
         }
       }
       setBulkQtyDrafts(initialDrafts);
-      const hasMissing = list.some((c) => !c.regular_milk_quantity_litres);
+      const hasMissing = allActive.some((c) => !c.regular_milk_quantity_litres);
       setBulkQtyOnlyMissing(hasMissing);
     } catch (err) {
       showToast(extractApiError(err, 'Failed to load customers for bulk update.'), 'error');
@@ -297,6 +311,7 @@ export const CustomersPage: React.FC = () => {
 
   const handleBulkSaveRegularQty = async (e: React.FormEvent) => {
     e.preventDefault();
+    setBulkQtyError(null);
     const updates: Array<{ customer_id: string; regular_milk_quantity_litres: string }> = [];
     for (const c of bulkQtyCustomers) {
       const raw = (bulkQtyDrafts[c.id] ?? '').trim();
@@ -304,10 +319,9 @@ export const CustomersPage: React.FC = () => {
       const existingNum = c.regular_milk_quantity_litres ? Number(c.regular_milk_quantity_litres) : null;
       const parsed = parsePositiveLitres(raw);
       if (parsed === null) {
-        showToast(
-          `Invalid regular quantity for ${c.full_name}. Enter a positive number in liters.`,
-          'error'
-        );
+        const msg = `Invalid regular quantity for ${c.full_name}. Enter a positive number in liters.`;
+        setBulkQtyError(msg);
+        showToast(msg, 'error');
         return;
       }
       if (existingNum === null || Math.abs(parsed - existingNum) > 0.0001) {
@@ -319,7 +333,9 @@ export const CustomersPage: React.FC = () => {
     }
 
     if (updates.length === 0) {
-      showToast('Enter or modify at least one customer regular quantity before saving.', 'error');
+      const msg = 'Enter or modify at least one customer regular quantity before saving.';
+      setBulkQtyError(msg);
+      showToast(msg, 'error');
       return;
     }
 
@@ -330,7 +346,19 @@ export const CustomersPage: React.FC = () => {
       setBulkQtyOpen(false);
       loadCustomers();
     } catch (err) {
-      showToast(extractApiError(err, 'Failed to bulk update regular quantities.'), 'error');
+      const rawData =
+        typeof err === 'object' &&
+        err !== null &&
+        'response' in err &&
+        (err as { response?: { status?: number; data?: { code?: string } } }).response;
+      const errCode = rawData ? rawData.data?.code : undefined;
+      const errStatus = rawData ? rawData.status : undefined;
+      const msg =
+        errStatus === 422 && errCode === 'INVALID_UUID'
+          ? 'Your backend server on Render has not deployed the bulk regular quantity endpoint yet. Please deploy the latest backend commit on Render (and run migrations), then click Save again.'
+          : extractApiError(err, 'Failed to bulk update regular quantities.');
+      setBulkQtyError(msg);
+      showToast(msg, 'error');
     } finally {
       setBulkQtySaving(false);
     }
@@ -1323,6 +1351,15 @@ export const CustomersPage: React.FC = () => {
           <LoadingSpinner label="Loading customers..." />
         ) : (
           <form onSubmit={(e) => void handleBulkSaveRegularQty(e)} className="space-y-4">
+            {bulkQtyError && (
+              <div
+                role="alert"
+                className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-800"
+              >
+                {bulkQtyError}
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 p-3 text-xs">
               <span className="font-medium text-slate-700">
                 Missing configuration:{' '}
@@ -1341,10 +1378,41 @@ export const CustomersPage: React.FC = () => {
               </label>
             </div>
 
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+              <input
+                type="text"
+                value={bulkQtySearch}
+                onChange={(e) => setBulkQtySearch(e.target.value)}
+                placeholder="Search customer by name, code, WhatsApp, or address..."
+                className="w-full rounded-xl border border-slate-300 py-2 pl-9 pr-3 text-sm focus:border-brand-600 focus:outline-none"
+              />
+            </div>
+
             <div className="max-h-80 divide-y divide-slate-100 overflow-y-auto rounded-xl border border-slate-200">
-              {bulkQtyCustomers
-                .filter((c) => !bulkQtyOnlyMissing || !c.regular_milk_quantity_litres)
-                .map((c) => (
+              {(() => {
+                const q = bulkQtySearch.trim().toLowerCase();
+                const visibleBulkCustomers = bulkQtyCustomers.filter((c) => {
+                  if (bulkQtyOnlyMissing && c.regular_milk_quantity_litres) return false;
+                  if (!q) return true;
+                  return (
+                    c.full_name.toLowerCase().includes(q) ||
+                    c.customer_code.toLowerCase().includes(q) ||
+                    c.whatsapp_number.toLowerCase().includes(q) ||
+                    (c.area || '').toLowerCase().includes(q) ||
+                    c.address.toLowerCase().includes(q)
+                  );
+                });
+                if (visibleBulkCustomers.length === 0) {
+                  return (
+                    <div className="p-6 text-center text-sm text-slate-500">
+                      {q
+                        ? 'No matching active customers found.'
+                        : 'All active customers already have regular quantities configured.'}
+                    </div>
+                  );
+                }
+                return visibleBulkCustomers.map((c) => (
                   <div
                     key={c.id}
                     className="flex flex-col gap-2 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between"
@@ -1353,7 +1421,7 @@ export const CustomersPage: React.FC = () => {
                       <div className="text-sm font-semibold text-slate-900">
                         {c.full_name}{' '}
                         <span className="text-xs font-normal text-slate-500">
-                          ({c.customer_code})
+                          ({c.customer_code} • {c.whatsapp_number})
                         </span>
                       </div>
                       <div className="text-xs text-slate-500">
@@ -1369,21 +1437,17 @@ export const CustomersPage: React.FC = () => {
                         placeholder="e.g., 1.5"
                         aria-label={`Regular liters for ${c.full_name}`}
                         value={bulkQtyDrafts[c.id] ?? ''}
-                        onChange={(e) =>
-                          setBulkQtyDrafts((prev) => ({ ...prev, [c.id]: e.target.value }))
-                        }
+                        onChange={(e) => {
+                          setBulkQtyError(null);
+                          setBulkQtyDrafts((prev) => ({ ...prev, [c.id]: e.target.value }));
+                        }}
                         className="w-28 rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm"
                       />
                       <span className="text-xs font-semibold text-slate-600">Liters</span>
                     </div>
                   </div>
-                ))}
-              {bulkQtyCustomers.filter((c) => !bulkQtyOnlyMissing || !c.regular_milk_quantity_litres)
-                .length === 0 && (
-                <div className="p-6 text-center text-sm text-slate-500">
-                  All active customers already have regular quantities configured.
-                </div>
-              )}
+                ));
+              })()}
             </div>
 
             <div className="flex justify-end gap-2 border-t border-slate-200 pt-3">
