@@ -1,5 +1,12 @@
 # Bill My Milk – Smart Milk Billing & Delivery Management
 
+[![Live Demo](https://img.shields.io/badge/Live_Demo-Vercel-000000?style=flat-square&logo=vercel&logoColor=white)](https://bill-my-milk-frontend.vercel.app)
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![Flask](https://img.shields.io/badge/Flask-3.1-000000?style=flat-square&logo=flask&logoColor=white)](https://flask.palletsprojects.com/)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-SQLAlchemy_2.0-4169E1?style=flat-square&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![React](https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=black)](https://react.dev/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-Vite-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+
 **Smart Milk Billing & Delivery Management**
 
 Bill My Milk is a production-ready multi-role dairy subscription, daily milk delivery, monthly billing, PDF/Excel reporting, and WhatsApp Business Cloud API invoicing platform built with **React + TypeScript + Vite + Tailwind CSS** and **Python + Flask + SQLAlchemy + PostgreSQL**.
@@ -184,3 +191,38 @@ npm test
 - [Backend Deployment (Render)](docs/deployment-backend.md)
 - [Backup and Restore](docs/backup-and-restore.md)
 - [Operations Guide](docs/operations-guide.md)
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart LR
+    U[Browser / Mobile<br/>Manager · Admin · Staff · Customer] -->|HTTPS + JWT / Cookie| FE[Vercel Frontend<br/>React 19 + TS + Vite]
+    FE -->|/api/v1 REST| BE[Render Backend<br/>Flask 3.1 + Gunicorn]
+    BE --> DB[(Supabase PostgreSQL<br/>SQLAlchemy + Alembic)]
+    BE --> ST[Private Invoice Storage<br/>Postgres / S3 / R2]
+    BE --> WA[Meta WhatsApp<br/>Business Cloud API]
+```
+
+---
+
+## Troubleshooting
+
+- **CORS / refresh cookie issues**: Ensure `FRONTEND_URL` and `CORS_ORIGINS` match the exact Vercel origin (no trailing slash), and set `JWT_COOKIE_SECURE=true` with `JWT_COOKIE_SAMESITE=None` in production.
+- **Database connection failure**: Use the Supabase **Session pooler** URL with `?sslmode=require` and URL-encode special characters in the password.
+- **Missing admin login on fresh deploy**: Run `flask --app wsgi:app bootstrap-manager --strict` with `MANAGER_INITIAL_*` environment variables set, then remove the password variable.
+
+---
+
+## Future Improvements
+
+- Add GitHub Actions CI running Pytest, Vitest, and TypeScript builds on every pull request.
+- Add automated scheduled reminders & payment status webhooks for WhatsApp Cloud API.
+- Add customer-facing delivery calendar visualizations and downloadable annual statements.
+
+---
+
+## Author
+
+**Keshaboina Karthik** — [GitHub](https://github.com/keshaboinakarthikyadav05-sketch) · [LinkedIn](https://www.linkedin.com/in/keshaboina-karthik-yadav-200510o)
